@@ -17,6 +17,19 @@ Le mode d'emploi est dans [docs/utilisation.md](docs/utilisation.md) (en anglais
 Les références aux ADR dans le code et le journal renvoient aux notes de décision du dépôt de
 développement, qui ne sont pas publiées.
 
+## Installer
+
+Sur Fedora (44 et suivantes, x86_64 et aarch64), depuis le dépôt COPR, avec les mises à jour
+par `dnf` :
+
+```sh
+sudo dnf copr enable f3nr1l/calinda
+sudo dnf install calinda
+```
+
+Les paquets de chaque version (RPM, SRPM, `.deb` pour Ubuntu) sont aussi joints aux
+[versions publiées](https://github.com/f3nr1l/calinda/releases).
+
 ## Organisation
 
 Les crates gardent le nom d'origine du projet.
