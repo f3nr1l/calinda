@@ -3,31 +3,27 @@
 
 //! Link of a flux of pages of the core with the loop of the interface
 //! (`annuaire.vue.alimentation`). The flux is produced on the thread of the connection; its
-//! notifier only wakes a local task of the GLib loop up, by a channel. The task takes the
-//! pages that arrived (`Flux::available`, without waiting) and gives them to the interface by
-//! chunks: between two chunks, the loop draws and reads the input. The objects are already
-//! decoded by the core; a chunk only makes rows.
+//! notifier only wakes a local task of the GLib loop up, by a channel. What to take and by
+//! which chunks is decided by `annuaire_views::feed::Pump`; the task only follows its steps:
+//! between two chunks, the loop draws and reads the input. The objects are already decoded
+//! by the core; a chunk only makes rows.
 
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use annuaire_core::search::SearchError;
 use annuaire_core::source::{Item, Notifier, ObjectFlux};
+use annuaire_views::feed::{Pump, Step};
 use futures_util::StreamExt;
 use gtk::glib;
-
-/// Items given per pass in the loop.
-pub const CHUNK: usize = 250;
 
 /// A flux being fed to the interface; `cancel` stops it (pages not yet given are dropped and
 /// the flux frees its cursor). Neither `deliver` nor `finish` are called after `cancel`.
 #[derive(Debug)]
 pub struct Feed {
-    flux: ObjectFlux,
-    cancelled: Rc<Cell<bool>>,
-    done: Rc<Cell<bool>>,
+    pump: Rc<RefCell<Pump>>,
 }
 
 impl Feed {
@@ -42,64 +38,45 @@ impl Feed {
         let flux = open(Box::new(move || {
             let _ = sender.unbounded_send(());
         }));
-        let feed = Rc::new(Self {
-            flux: flux.clone(),
-            cancelled: Rc::new(Cell::new(false)),
-            done: Rc::new(Cell::new(false)),
-        });
-        let (cancelled, done) = (feed.cancelled.clone(), feed.done.clone());
+        let pump = Rc::new(RefCell::new(Pump::new(flux)));
+        let feed = Rc::new(Self { pump: pump.clone() });
         glib::spawn_future_local(async move {
-            let result = loop {
-                let pages = match flux.available() {
-                    Ok(pages) => pages,
-                    Err(error) => break Some(error),
-                };
-                for page in pages {
-                    let mut items = page.into_iter().peekable();
-                    while items.peek().is_some() {
-                        if cancelled.get() {
-                            return;
-                        }
-                        deliver(items.by_ref().take(CHUNK).collect());
+            loop {
+                // The borrow ends with the statement: `deliver` may cancel the feed.
+                let step = pump.borrow_mut().step();
+                match step {
+                    Step::Deliver(items) => {
+                        deliver(items);
                         // The rest at the next turn of the loop.
                         glib::timeout_future(Duration::ZERO).await;
                     }
-                }
-                if cancelled.get() {
-                    return;
-                }
-                if flux.finished() {
-                    // Every page was given: what remains is the production error, if any.
-                    match flux.available() {
-                        Ok(rest) => {
-                            for page in rest {
-                                deliver(page);
-                            }
-                            break None;
+                    Step::Wait => {
+                        if wakes.next().await.is_none() {
+                            return;
                         }
-                        Err(error) => break Some(error),
                     }
+                    Step::Finished { rest, error } => {
+                        for page in rest {
+                            deliver(page);
+                        }
+                        let tell = pump.borrow_mut().conclude();
+                        if tell {
+                            finish(error);
+                        }
+                        return;
+                    }
+                    Step::Stopped => return,
                 }
-                if wakes.next().await.is_none() {
-                    return;
-                }
-            };
-            done.set(true);
-            if !cancelled.get() {
-                finish(result);
             }
         });
         feed
     }
 
     pub fn cancel(&self) {
-        if !self.done.get() {
-            self.cancelled.set(true);
-            self.flux.cancel();
-        }
+        self.pump.borrow_mut().cancel();
     }
 
     pub fn finished(&self) -> bool {
-        self.done.get() || self.cancelled.get()
+        self.pump.borrow().finished_or_cancelled()
     }
 }

@@ -17,7 +17,7 @@ License: MIT or Apache-2.0
 Comment: Crates Rust liées à l'application, chacune sous sa licence (fichier
  Cargo.toml et fichiers LICENSE de son répertoire) : MIT, Apache-2.0,
  Unicode-3.0, ISC, Zlib, Unlicense, 0BSD, selon la crate (relevé du
- 2026-10-16 : cargo tree -p annuaire-app -e normal --format '{l}').
+ 2026-12-01 : cargo tree -p annuaire-app -e normal --format '{l}').
 
 License: GPL-3.0-or-later
  On Debian systems, the full text of the GNU General Public License version 3

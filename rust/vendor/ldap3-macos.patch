@@ -1,0 +1,22 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index cd754ff..09d39a9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -99,9 +99,17 @@ version = "0.1.89"
+ [dependencies.bytes]
+ version = "1.10.1"
+ 
++# Annuaire patch: no `iov` feature on macOS. GSS.framework refuses the STREAM buffer that
++# cross-krb5 gives to gss_unwrap_iov; without the feature it calls gss_unwrap.
+ [dependencies.cross-krb5]
+ version = "0.4.2"
+ optional = true
++default-features = false
++
++[target.'cfg(not(target_os = "macos"))'.dependencies.cross-krb5]
++version = "0.4.2"
++optional = true
++features = ["iov"]
+ 
+ [dependencies.either]
+ version = "1.15.0"

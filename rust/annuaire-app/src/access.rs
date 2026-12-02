@@ -10,18 +10,14 @@
 //! from « Shares » (the root of a share).
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use annuaire_codecs::Sid;
 use annuaire_core::cache::Source;
 use annuaire_core::connection::Connection;
-use annuaire_core::effective_access::{self, Effective, Target};
-use annuaire_core::ntfs;
+use annuaire_core::effective_access::{Effective, Target};
 use annuaire_core::source::Item;
 use annuaire_core::sysvol::Protection;
 use gtk::{gio, glib};
@@ -37,39 +33,9 @@ use crate::security_views as sv;
 use crate::share_views::Names;
 use crate::sheet_views::{self as sheet, ElementView};
 
-const DELAY: Duration = Duration::from_secs(30);
-
 fn empty(list: &gtk::ListBox) {
     while let Some(child) = list.row_at_index(0) {
         list.remove(&child);
-    }
-}
-
-/// An error of the reading, in words.
-fn problem(error: &effective_access::Error, server: &str, domain: &str) -> errors::Problem {
-    use effective_access::Error;
-    match error {
-        Error::Directory(f) => errors::failure_problem(f, domain),
-        Error::Share(e) => errors::share_problem(e, server),
-        Error::Folder(e) => errors::file_problem(e, server),
-        Error::NoPrincipal(dn) => errors::Problem {
-            message: tr("This account or group no longer exists, or has no SID."),
-            detail: dn.clone(),
-            ticket: false,
-            kerberos: false,
-        },
-        Error::NoFolder(path) => errors::Problem {
-            message: tr("This element no longer exists on the server."),
-            detail: path.clone(),
-            ticket: false,
-            kerberos: false,
-        },
-        Error::Descriptor(e) => errors::Problem {
-            message: tr("Unreadable permissions"),
-            detail: e.to_string(),
-            ticket: false,
-            kerberos: false,
-        },
     }
 }
 
@@ -291,15 +257,9 @@ impl AccessDialog {
         imp.result_group.set_visible(false);
         imp.state_group.set_visible(true);
         imp.spinner.set_visible(true);
-        imp.state_label
-            .set_label(&tr("Reading the groups and the permissions…"));
+        imp.state_label.set_label(&av::reading_text());
         let Some(connection) = imp.connection.borrow().clone() else {
-            self.failed(&errors::Problem {
-                message: tr("No domain is open."),
-                detail: String::new(),
-                ticket: false,
-                kerberos: false,
-            });
+            self.failed(&av::no_domain());
             return;
         };
         let target = self.target();
@@ -310,33 +270,15 @@ impl AccessDialog {
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
             let server = target.server.clone();
-            let read = gio::spawn_blocking(move || {
-                let e = effective_access::read(&connection, &dn, &target, protection, DELAY)?;
-                let mut sids: HashSet<Sid> = e.token.sids().iter().copied().collect();
-                for d in e
-                    .share_descriptor
-                    .iter()
-                    .chain(std::iter::once(&e.folder_descriptor))
-                {
-                    sids.extend(ntfs::dacl_of(d).iter().filter_map(|a| a.sid()));
-                    sids.extend(d.owner);
-                }
-                let names = crate::file_security::name_all(
-                    Some(connection),
-                    &target.server,
-                    sids,
-                    protection,
-                );
-                Ok::<_, effective_access::Error>((e, names))
-            })
-            .await;
+            let read =
+                gio::spawn_blocking(move || av::read(connection, &dn, &target, protection)).await;
             let Some(dialog) = weak.upgrade() else { return };
             if dialog.imp().generation.get() != generation {
                 return;
             }
             match read {
                 Ok(Ok((e, names))) => dialog.show(e, names),
-                Ok(Err(error)) => dialog.failed(&problem(&error, &server, &domain)),
+                Ok(Err(error)) => dialog.failed(&av::problem(&error, &server, &domain)),
                 Err(_) => {}
             }
         });
@@ -345,50 +287,37 @@ impl AccessDialog {
     fn failed(&self, problem: &errors::Problem) {
         let imp = self.imp();
         imp.spinner.set_visible(false);
-        imp.state_label
-            .set_label(&format!("{}\n{}", problem.message, problem.detail));
+        imp.state_label.set_label(&av::failure_text(problem));
         imp.state_label.add_css_class("error");
         imp.done.set(true);
     }
 
     fn show(&self, e: Effective, names: Names) {
         let imp = self.imp();
-        let folder = imp.folder.get();
+        let view = av::shown(&e, imp.folder.get(), &names);
         imp.state_group.set_visible(false);
         imp.state_label.remove_css_class("error");
         imp.summary_row
-            .set_title(&glib::markup_escape_text(&av::summary(&e, folder)));
-        imp.summary_row.set_subtitle(&if e.token.is_group {
-            tr("A group given in place of an account: as for one of its members.")
-        } else {
-            String::new()
-        });
+            .set_title(&glib::markup_escape_text(&view.summary));
+        imp.summary_row.set_subtitle(&view.group_note);
         empty(&imp.rights_list);
-        for line in av::right_lines(&e, folder, &names) {
-            let subtitle = format!(
-                "{}\n{}",
-                av::limit_text(line.limit),
-                line.reasons.join("\n")
-            );
+        for right in &view.rights {
             let row = adw::ActionRow::builder()
-                .title(glib::markup_escape_text(&line.name).as_str())
-                .subtitle(glib::markup_escape_text(&subtitle).as_str())
+                .title(glib::markup_escape_text(&right.name).as_str())
+                .subtitle(glib::markup_escape_text(&right.subtitle).as_str())
                 .subtitle_lines(0)
                 .build();
-            let icon = gtk::Image::from_icon_name(if line.granted {
+            let icon = gtk::Image::from_icon_name(if right.granted {
                 "object-select-symbolic"
             } else {
                 "action-unavailable-symbolic"
             });
-            icon.update_property(&[gtk::accessible::Property::Label(&av::limit_text(
-                line.limit,
-            ))]);
+            icon.update_property(&[gtk::accessible::Property::Label(&right.mark)]);
             row.add_prefix(&icon);
             imp.rights_list.append(&row);
         }
-        imp.notes_label.set_label(&av::notes(&e).join("\n"));
-        imp.identities_label
-            .set_label(&av::identities(&e, &names).join("\n"));
+        imp.notes_label.set_label(&view.notes);
+        imp.identities_label.set_label(&view.identities);
         imp.result_group.set_visible(true);
         *imp.result.borrow_mut() = Some((e, names));
         imp.done.set(true);
@@ -408,27 +337,6 @@ impl AccessDialog {
         let Some((e, names)) = imp.result.borrow().clone() else {
             return vec![format!("erreur | {}", imp.state_label.label())];
         };
-        let folder = imp.folder.get();
-        let mut out = vec![
-            format!("résumé | {}", av::summary(&e, folder)),
-            format!(
-                "masques | effectif 0x{:x} | partage {} | ntfs 0x{:x}",
-                e.granted,
-                e.share
-                    .as_ref()
-                    .map_or_else(|| "-".into(), |s| format!("0x{:x}", s.granted)),
-                e.folder.granted
-            ),
-        ];
-        for line in av::right_lines(&e, folder, &names) {
-            out.push(format!(
-                "{} | {} | {}",
-                line.name,
-                av::limit_text(line.limit),
-                line.reasons.join(" | ")
-            ));
-        }
-        out.extend(av::notes(&e).into_iter().map(|n| format!("note | {n}")));
-        out
+        av::trial_lines(&e, imp.folder.get(), &names)
     }
 }

@@ -1,7 +1,10 @@
 # Objets supprimés (J9.1, ADR 0024), avec audit_ecrans.sh SORTIE tests/interface/essais-corbeille.txt,
 # sur LAB.TEST (sans corbeille). Préparation et constat par l'essai labo recycle_interface
 # (ANNUAIRE_LABO_CORBEILLE=preparer, puis verifier et nettoyer) : ui-user, ui-ou (avec ui-child)
-# et ui-pc supprimés dans OU=Essais-J91-UI, un groupe ui-pc à la place de ce dernier.
+# et ui-pc supprimés dans OU=Essais-J91-UI, un groupe ui-pc à la place de ce dernier. Chaque
+# passe laisse des pierres tombales ui-* sous CN=Deleted Objects (nettoyer supprime de nouveau ce
+# qui a été restauré) : l'étape `restaurer` ne choisit, pour chaque nom, que la ligne la plus
+# récente, celle que la préparation vient de supprimer.
 # Étapes : en-tête de `deleted_trial` (rust/annuaire-app/src/trial.rs), arguments séparés par §.
 # 1. La fenêtre, filtrée sur « ui- » (relevé AT-SPI de la liste).
 corbeille-liste|env:ANNUAIRE_ESSAI_CORBEILLE=domaine§lab.test;;corbeille;;filtre§ui-|wait:20

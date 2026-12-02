@@ -13,167 +13,60 @@
 //! (`AttributeEdit`), the protection as `Draft::protect`. « Apply » makes one changeset of
 //! them (`sheet_views::prepare_changeset`): no other way of writing.
 
-use std::collections::HashMap;
-
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use annuaire_codecs::Sid;
-use annuaire_codecs::logon_hours::{self, LogonHours};
+use annuaire_codecs::logon_hours::LogonHours;
 use annuaire_core::account_tabs::{self as at, Delegation};
-use annuaire_core::changes::Values;
 use annuaire_core::model::Object;
-use annuaire_core::source::{Record, name_from_dn};
+use annuaire_core::source::name_from_dn;
+use annuaire_views::sheet_model::Shown;
+use annuaire_views::sheet_tabs::{
+    self as st, HoursGrid, ProtectionRead, ProtectionView, Refusal, ServicePicker, SpnChecked,
+    SpnStep, TabRow,
+};
 use gtk::{gio, glib};
 
 use super::Sheet;
-use crate::errors;
-use crate::i18n::{fill, tr, tr_n};
+use crate::i18n::tr;
 use crate::members::MembersDialog;
-use crate::sheet_views::AttributeEdit;
 
-/// What the tabs read at the opening of the sheet; what is wanted lives in the draft.
-#[derive(Debug, Default)]
-pub struct Tabs {
-    pub hours: Values,
-    pub services: Values,
-    pub spns: Values,
-    pub rbcd: Values,
-    /// Names of the accounts of the RBCD descriptor (read after the display, or chosen).
-    pub names: HashMap<Sid, String>,
-    /// Read after the display; None until then, or unreadable.
-    pub protected: Option<bool>,
-    /// The bound account may write the RBCD descriptor (not on Samba 4.22, which applies the
-    /// `systemOnly` of its schema).
-    pub rbcd_writable: bool,
-    /// Readings in flight (protection, SID of an account, SPN checked): the trials wait.
-    pub pending: u32,
-}
-
-/// Offset of the local time zone now, in seconds ahead of UTC.
-pub fn local_offset_seconds() -> i64 {
-    glib::DateTime::now_local().map_or(0, |d| d.utc_offset().as_seconds())
-}
-
-/// « UTC−04:00 ».
-pub fn offset_text(seconds: i64) -> String {
-    let sign = if seconds < 0 { '−' } else { '+' };
-    let minutes = seconds.abs() / 60;
-    format!("UTC{sign}{:02}:{:02}", minutes / 60, minutes % 60)
-}
-
-/// Days in the order of the grid (Monday first), as indexes of the codec (0: Sunday).
-pub const DAYS: [usize; 7] = [1, 2, 3, 4, 5, 6, 0];
-
-pub fn day_name(day: usize) -> String {
-    match day {
-        0 => tr("Sunday"),
-        1 => tr("Monday"),
-        2 => tr("Tuesday"),
-        3 => tr("Wednesday"),
-        4 => tr("Thursday"),
-        5 => tr("Friday"),
-        _ => tr("Saturday"),
-    }
-}
-
-/// What the « Logon hours » row says of the hours (`values`: the attribute).
-pub fn hours_summary(values: &[Vec<u8>], offset_seconds: i64) -> String {
-    match LogonHours::from_attribute(values) {
-        Err(_) => tr("Unreadable value"),
-        Ok(hours) if hours.all_allowed() => tr("Logon allowed at all hours"),
-        Ok(hours) if hours.allowed() == 0 => tr("Logon never allowed"),
-        Ok(hours) => fill(
-            &tr_n(
-                "Logon allowed {n} hour a week (local time, {offset})",
-                "Logon allowed {n} hours a week (local time, {offset})",
-                hours.allowed() as u64,
-            ),
-            &[
-                ("n", &hours.allowed().to_string()),
-                ("offset", &offset_text(offset_seconds)),
-            ],
-        ),
-    }
-}
-
-/// The value of `logonHours` to want for `hours`: unchanged when the attribute is absent and
-/// every hour stays allowed, otherwise the 21 bytes (all allowed: `0xFF` everywhere, as ADUC).
-pub fn hours_value(origin: &[Vec<u8>], hours: &LogonHours) -> Values {
-    if origin.is_empty() && hours.all_allowed() {
-        Vec::new()
-    } else {
-        vec![hours.encode()]
-    }
-}
-
-fn texts(values: &[Vec<u8>]) -> Vec<String> {
-    values
-        .iter()
-        .map(|v| String::from_utf8_lossy(v).into_owned())
-        .collect()
-}
-
-fn values_of(texts: &[String]) -> Values {
-    texts.iter().map(|t| t.as_bytes().to_vec()).collect()
-}
+pub use annuaire_views::sheet_tabs::local_offset_seconds;
 
 impl Sheet {
-    fn tabs_current(&self, attribute: &str, origin: &Values) -> Values {
-        self.imp()
-            .draft
-            .borrow()
-            .edit_of(attribute)
-            .map_or_else(|| origin.clone(), |e| e.wanted.clone())
-    }
-
-    /// Puts an edit of an account tab in the draft (back to the origin: removed).
-    fn tabs_edit(&self, attribute: &str, single: bool, origin: Values, wanted: Values) {
-        let kept = self.imp().draft.borrow_mut().edit(AttributeEdit {
-            attribute: attribute.to_owned(),
-            single,
-            origin,
-            wanted,
-        });
-        if let Err(error) = kept {
+    /// Shows what a gesture of the tabs came to: the refusal in a toast, then the bar and
+    /// the lists from the draft.
+    fn tabs_done(&self, kept: Result<(), Refusal>) {
+        if let Err(refusal) = kept {
             self.imp()
                 .toasts
-                .add_toast(adw::Toast::new(&error.message()));
+                .add_toast(adw::Toast::new(&refusal.message));
+            if refusal.before_draft {
+                return;
+            }
         }
         self.update_bar();
         self.tabs_refresh();
     }
 
+    fn tabs_show_protection(&self, view: &ProtectionView) {
+        let switch = &self.imp().protection_switch;
+        switch.set_active(view.active);
+        switch.set_sensitive(view.sensitive);
+        switch.set_subtitle(&view.subtitle);
+    }
+
     /// Fills the account tabs from the object read (in `show`, while `filling`).
-    pub(super) fn tabs_show(&self, record: &Record, object: &Object) {
+    pub(super) fn tabs_show(&self, shown: &Shown) {
         let imp = self.imp();
-        let account = object.account();
-        let user = matches!(object, Object::User { .. });
-        imp.delegation_page.set_visible(account.is_some());
-        imp.restrictions_group.set_visible(user);
-        {
-            let mut tabs = imp.tabs.borrow_mut();
-            let entry = &record.entry;
-            tabs.hours = entry.values(at::LOGON_HOURS).to_vec();
-            tabs.services = entry.values(at::DELEGATE_TO).to_vec();
-            tabs.spns = entry.values(at::SPN).to_vec();
-            tabs.rbcd = entry.values(at::RBCD).to_vec();
-        }
+        imp.delegation_page
+            .set_visible(shown.sections.delegation_tab);
+        imp.restrictions_group
+            .set_visible(shown.sections.restrictions);
         // The protection read before (« Discard ») is shown until it is read again.
-        let read_only = imp.read_only.get();
-        let protected = imp.tabs.borrow().protected;
-        imp.protection_switch.set_active(protected.unwrap_or(false));
-        imp.protection_switch
-            .set_sensitive(protected.is_some() && !read_only);
-        imp.protection_switch.set_subtitle(&if protected.is_some() {
-            String::new()
-        } else {
-            tr("Reading…")
-        });
-        imp.logon_hours_button.set_label(&if read_only {
-            tr("Show…")
-        } else {
-            tr("Edit…")
-        });
+        let read_only = imp.model.borrow().read_only;
+        self.tabs_show_protection(&shown.protection);
+        imp.logon_hours_button
+            .set_label(&st::hours_button_label(read_only));
         for widget in [
             imp.delegation_none.upcast_ref::<gtk::Widget>(),
             imp.delegation_any.upcast_ref(),
@@ -184,10 +77,7 @@ impl Sheet {
             widget.set_sensitive(!read_only);
         }
         imp.spn_add_group.set_visible(!read_only);
-        if let Some(account) = account {
-            let tabs = imp.tabs.borrow();
-            let choice = Delegation::of(account.uac, tabs.services.len());
-            drop(tabs);
+        if let Some(choice) = shown.delegation {
             self.tabs_show_delegation(choice);
         }
         self.tabs_refresh();
@@ -216,57 +106,39 @@ impl Sheet {
     /// the accounts of the RBCD descriptor, whether the DC lets the account write it.
     pub(super) fn tabs_read(&self, generation: u64, object: &Object) {
         let (source, dn, weak) = (self.source(), self.dn(), self.downgrade());
-        let rbcd = self.imp().tabs.borrow().rbcd.clone();
+        let rbcd = self.imp().model.borrow().tabs.rbcd.clone();
         let account = object.account().is_some();
         self.tabs_busy(true);
         glib::spawn_future_local(async move {
             let read = gio::spawn_blocking(move || {
-                let reader = source.reader(&dn);
-                let protected = at::read_protection(&reader, &dn);
-                let sids: std::collections::HashSet<Sid> = at::rbcd_sids(&rbcd)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
-                let names = if sids.is_empty() {
-                    HashMap::new()
-                } else {
-                    annuaire_core::security::name_sids(&reader, sids).unwrap_or_default()
-                };
-                let writable = account && at::rbcd_writable(&reader, &dn).unwrap_or(false);
-                (protected, names, writable)
+                st::read_after_display(source.as_ref(), &dn, &rbcd, account)
             })
             .await;
             let Some(sheet) = weak.upgrade() else { return };
             sheet.tabs_busy(false);
             let imp = sheet.imp();
-            if imp.generation.get() != generation {
+            if !imp.model.borrow().is_current(generation) {
                 return;
             }
-            let Ok((protected, names, writable)) = read else {
+            let Ok(read) = read else {
                 return;
             };
-            {
-                let mut tabs = imp.tabs.borrow_mut();
-                tabs.names
-                    .extend(names.into_iter().map(|(sid, n)| (sid, n.name)));
-                tabs.rbcd_writable = writable;
-            }
             let domain = sheet.source().profile().domain.clone();
+            let protection = {
+                let mut model = imp.model.borrow_mut();
+                let model = &mut *model;
+                model
+                    .tabs
+                    .apply_read(&model.draft, read, &domain, model.read_only)
+            };
             imp.filling.set(true);
-            match protected {
-                Ok(Some(protected)) => {
-                    imp.tabs.borrow_mut().protected = Some(protected);
-                    let wanted = imp.draft.borrow().protect.unwrap_or(protected);
-                    imp.protection_switch.set_active(wanted);
-                    imp.protection_switch.set_subtitle("");
-                    imp.protection_switch.set_sensitive(!imp.read_only.get());
+            match protection {
+                ProtectionRead::Known(view) => {
+                    imp.protection_switch.set_active(view.active);
+                    imp.protection_switch.set_subtitle(&view.subtitle);
+                    imp.protection_switch.set_sensitive(view.sensitive);
                 }
-                Ok(None) => imp
-                    .protection_switch
-                    .set_subtitle(&tr("The permissions of the object cannot be read.")),
-                Err(failure) => imp
-                    .protection_switch
-                    .set_subtitle(&errors::failure_problem(&failure, &domain).message),
+                ProtectionRead::Unknown(why) => imp.protection_switch.set_subtitle(&why),
             }
             imp.filling.set(false);
             sheet.tabs_refresh();
@@ -276,63 +148,36 @@ impl Sheet {
     /// The lists and summaries of the tabs, from the draft (or the values read).
     fn tabs_refresh(&self) {
         let imp = self.imp();
-        let read_only = imp.read_only.get();
-        let (hours, services, spns, rbcd, names, writable) = {
-            let tabs = imp.tabs.borrow();
-            (
-                self.tabs_current(at::LOGON_HOURS, &tabs.hours),
-                texts(&self.tabs_current(at::DELEGATE_TO, &tabs.services)),
-                texts(&self.tabs_current(at::SPN, &tabs.spns)),
-                at::rbcd_sids(&self.tabs_current(at::RBCD, &tabs.rbcd)),
-                tabs.names.clone(),
-                tabs.rbcd_writable,
+        let constrained = imp.delegation_services.is_active();
+        let view = {
+            let model = imp.model.borrow();
+            model.tabs.view(
+                &model.draft,
+                model.read_only,
+                constrained,
+                local_offset_seconds(),
             )
         };
-        imp.logon_hours_row
-            .set_subtitle(&hours_summary(&hours, local_offset_seconds()));
-        let constrained = imp.delegation_services.is_active();
+        imp.logon_hours_row.set_subtitle(&view.hours_summary);
         imp.add_services_button
-            .set_visible(!read_only && constrained);
+            .set_visible(view.add_services_visible);
         fill_list(
             &imp.services_list,
-            &services
-                .iter()
-                .map(|s| (s.clone(), String::new(), s.clone()))
-                .collect::<Vec<_>>(),
-            (!read_only).then(|| self.remover(at::DELEGATE_TO)),
+            &view.services,
+            view.removable.then(|| self.remover(at::DELEGATE_TO)),
         );
         fill_list(
             &imp.spn_list,
-            &spns
-                .iter()
-                .map(|s| (s.clone(), String::new(), s.clone()))
-                .collect::<Vec<_>>(),
-            (!read_only).then(|| self.remover(at::SPN)),
+            &view.spns,
+            view.removable.then(|| self.remover(at::SPN)),
         );
-        let rbcd_rows: Vec<(String, String, String)> = match &rbcd {
-            Ok(sids) => sids
-                .iter()
-                .map(|sid| {
-                    (
-                        names.get(sid).cloned().unwrap_or_else(|| sid.to_string()),
-                        sid.to_string(),
-                        sid.to_string(),
-                    )
-                })
-                .collect(),
-            Err(e) => vec![(tr("Unreadable value"), e.to_string(), String::new())],
-        };
-        let editable = !read_only && writable;
-        imp.add_rbcd_button.set_visible(editable);
-        let refused = tr(
-            "The domain controller declares this attribute system-only (Samba): it cannot be written over LDAP. On a Samba DC, use “samba-tool delegation add-principal”.",
-        );
+        imp.add_rbcd_button.set_visible(view.rbcd_editable);
         imp.rbcd_group
-            .set_description((!writable && !read_only).then_some(refused.as_str()));
+            .set_description(view.rbcd_description.as_deref());
         fill_list(
             &imp.rbcd_list,
-            &rbcd_rows,
-            editable.then(|| self.rbcd_remover()),
+            &view.rbcd,
+            view.rbcd_editable.then(|| self.rbcd_remover()),
         );
     }
 
@@ -340,10 +185,12 @@ impl Sheet {
         let weak = self.downgrade();
         Box::new(move |value: String| {
             let Some(sheet) = weak.upgrade() else { return };
-            let origin = sheet.tabs_origin(attribute);
-            let mut wanted = sheet.tabs_current(attribute, &origin);
-            wanted.retain(|v| v != value.as_bytes());
-            sheet.tabs_edit(attribute, false, origin, wanted);
+            let kept = {
+                let mut model = sheet.imp().model.borrow_mut();
+                let model = &mut *model;
+                model.tabs.remove_value(&mut model.draft, attribute, &value)
+            };
+            sheet.tabs_done(kept);
         })
     }
 
@@ -351,36 +198,15 @@ impl Sheet {
         let weak = self.downgrade();
         Box::new(move |sid: String| {
             let Some(sheet) = weak.upgrade() else { return };
-            let Ok(sid) = sid.parse::<Sid>() else { return };
-            let origin = sheet.tabs_origin(at::RBCD);
-            let mut sids =
-                at::rbcd_sids(&sheet.tabs_current(at::RBCD, &origin)).unwrap_or_default();
-            sids.retain(|s| *s != sid);
-            sheet.tabs_set_rbcd(&origin, &sids);
-        })
-    }
-
-    fn tabs_set_rbcd(&self, origin: &Values, sids: &[Sid]) {
-        match at::rbcd_value(origin, sids) {
-            Ok(wanted) => self.tabs_edit(at::RBCD, true, origin.clone(), wanted),
-            Err(e) => {
-                self.imp()
-                    .toasts
-                    .add_toast(adw::Toast::new(&crate::codec_texts::codec_message(
-                        &e.to_string(),
-                    )))
+            let kept = {
+                let mut model = sheet.imp().model.borrow_mut();
+                let model = &mut *model;
+                model.tabs.remove_rbcd(&mut model.draft, &sid)
+            };
+            if let Some(kept) = kept {
+                sheet.tabs_done(kept);
             }
-        }
-    }
-
-    fn tabs_origin(&self, attribute: &str) -> Values {
-        let tabs = self.imp().tabs.borrow();
-        match attribute {
-            at::LOGON_HOURS => tabs.hours.clone(),
-            at::DELEGATE_TO => tabs.services.clone(),
-            at::SPN => tabs.spns.clone(),
-            _ => tabs.rbcd.clone(),
-        }
+        })
     }
 
     /// `protection_changed`.
@@ -389,12 +215,16 @@ impl Sheet {
         if imp.filling.get() {
             return;
         }
-        let Some(read) = imp.tabs.borrow().protected else {
-            return;
-        };
-        imp.last_row.set(Some(imp.protection_switch.upcast_ref()));
         let wanted = imp.protection_switch.is_active();
-        imp.draft.borrow_mut().protect = (wanted != read).then_some(wanted);
+        let kept = {
+            let mut model = imp.model.borrow_mut();
+            let model = &mut *model;
+            model.tabs.set_protection(&mut model.draft, wanted)
+        };
+        if !kept {
+            return;
+        }
+        imp.last_row.set(Some(imp.protection_switch.upcast_ref()));
         self.update_bar();
     }
 
@@ -402,7 +232,7 @@ impl Sheet {
     /// the list of services emptied when it no longer applies (as ADUC).
     pub(super) fn delegation_changed(&self) {
         let imp = self.imp();
-        if imp.filling.get() || imp.record.borrow().is_none() {
+        if imp.filling.get() || imp.model.borrow().record.is_none() {
             return;
         }
         let choice = if imp.delegation_any.is_active() {
@@ -415,41 +245,25 @@ impl Sheet {
             Delegation::None
         };
         imp.last_row.set(Some(imp.delegation_none.upcast_ref()));
-        let present = imp
-            .draft
-            .borrow()
-            .value("userAccountControl")
-            .trim()
-            .parse::<i64>()
-            .unwrap_or(0);
-        let flags = choice.uac((present & 0xFFFF_FFFF) as u32);
-        let value = annuaire_codecs::uac::UserAccountControl(flags).encode();
-        let _ = imp
-            .draft
-            .borrow_mut()
-            .input("userAccountControl", &value.to_string());
-        let origin = self.tabs_origin(at::DELEGATE_TO);
-        let current = self.tabs_current(at::DELEGATE_TO, &origin);
-        if !choice.keeps_services() && !current.is_empty() {
-            self.tabs_edit(at::DELEGATE_TO, false, origin, Vec::new());
-        } else if choice.keeps_services() && current.is_empty() && !origin.is_empty() {
-            self.tabs_edit(at::DELEGATE_TO, false, origin.clone(), origin);
-        } else {
-            self.update_bar();
-            self.tabs_refresh();
-        }
+        let kept = {
+            let mut model = imp.model.borrow_mut();
+            let model = &mut *model;
+            model.tabs.choose_delegation(&mut model.draft, choice)
+        };
+        self.tabs_done(kept);
     }
 
     /// « Edit… » of the logon hours: the grid in local time.
     pub(super) fn edit_logon_hours(&self) -> adw::Dialog {
-        let origin = self.tabs_origin(at::LOGON_HOURS);
-        let hours = LogonHours::from_attribute(&self.tabs_current(at::LOGON_HOURS, &origin))
-            .unwrap_or_default();
+        let (hours, read_only) = {
+            let model = self.imp().model.borrow();
+            (model.tabs.hours(&model.draft), model.read_only)
+        };
         let weak = self.downgrade();
         let dialog = logon_hours_dialog(
             hours,
             local_offset_seconds(),
-            self.imp().read_only.get(),
+            read_only,
             Box::new(move |hours| {
                 if let Some(sheet) = weak.upgrade() {
                     sheet.tabs_set_hours(&hours);
@@ -461,12 +275,14 @@ impl Sheet {
     }
 
     fn tabs_set_hours(&self, hours: &LogonHours) {
-        self.imp()
-            .last_row
-            .set(Some(self.imp().logon_hours_row.upcast_ref()));
-        let origin = self.tabs_origin(at::LOGON_HOURS);
-        let wanted = hours_value(&origin, hours);
-        self.tabs_edit(at::LOGON_HOURS, true, origin, wanted);
+        let imp = self.imp();
+        imp.last_row.set(Some(imp.logon_hours_row.upcast_ref()));
+        let kept = {
+            let mut model = imp.model.borrow_mut();
+            let model = &mut *model;
+            model.tabs.set_hours(&mut model.draft, hours)
+        };
+        self.tabs_done(kept);
     }
 
     /// « Add Services… »: SPNs of the accounts of the directory.
@@ -485,14 +301,12 @@ impl Sheet {
     }
 
     fn tabs_add_services(&self, chosen: &[String]) {
-        let origin = self.tabs_origin(at::DELEGATE_TO);
-        let mut wanted = texts(&self.tabs_current(at::DELEGATE_TO, &origin));
-        for spn in chosen {
-            if !wanted.iter().any(|w| w.eq_ignore_ascii_case(spn)) {
-                wanted.push(spn.clone());
-            }
-        }
-        self.tabs_edit(at::DELEGATE_TO, false, origin, values_of(&wanted));
+        let kept = {
+            let mut model = self.imp().model.borrow_mut();
+            let model = &mut *model;
+            model.tabs.add_services(&mut model.draft, chosen)
+        };
+        self.tabs_done(kept);
     }
 
     /// « Add Accounts… » of the RBCD: an account chosen, its SID read.
@@ -519,32 +333,22 @@ impl Sheet {
         );
         self.tabs_busy(true);
         glib::spawn_future_local(async move {
-            let read = gio::spawn_blocking(move || source.record(&asked, &["objectSid"])).await;
+            let read = gio::spawn_blocking(move || st::read_sid(source.as_ref(), &asked)).await;
             let Some(sheet) = weak.upgrade() else { return };
             sheet.tabs_busy(false);
-            let sid = match read {
-                Ok(Ok(Some(record))) => record
-                    .entry
-                    .values("objectSid")
-                    .first()
-                    .and_then(|v| Sid::decode(v).ok()),
-                _ => None,
-            };
-            let Some(sid) = sid else {
-                sheet.imp().toasts.add_toast(adw::Toast::new(&fill(
-                    &tr("“{nom}” has no security identifier: it cannot be allowed to delegate."),
-                    &[("nom", &name)],
-                )));
+            let Some(sid) = read.ok().flatten() else {
+                sheet
+                    .imp()
+                    .toasts
+                    .add_toast(adw::Toast::new(&st::no_sid_message(&name)));
                 return;
             };
-            sheet.imp().tabs.borrow_mut().names.insert(sid, name);
-            let origin = sheet.tabs_origin(at::RBCD);
-            let mut sids =
-                at::rbcd_sids(&sheet.tabs_current(at::RBCD, &origin)).unwrap_or_default();
-            if !sids.contains(&sid) {
-                sids.push(sid);
-            }
-            sheet.tabs_set_rbcd(&origin, &sids);
+            let kept = {
+                let mut model = sheet.imp().model.borrow_mut();
+                let model = &mut *model;
+                model.tabs.add_rbcd(&mut model.draft, sid, &name)
+            };
+            sheet.tabs_done(kept);
         });
     }
 
@@ -552,78 +356,64 @@ impl Sheet {
     pub(super) fn add_spn(&self) {
         let imp = self.imp();
         let entry = imp.spn_entry.clone();
-        let text = entry.text().trim().to_owned();
-        if text.is_empty() {
-            return;
-        }
-        if at::check_spn(&text).is_err() {
-            mark(
-                &entry,
-                Some(&tr(
-                    "A service principal name has the form service/host, or service/host:port.",
-                )),
-            );
-            return;
-        }
-        let origin = self.tabs_origin(at::SPN);
-        let current = texts(&self.tabs_current(at::SPN, &origin));
-        if current.iter().any(|s| s.eq_ignore_ascii_case(&text)) {
-            entry.set_text("");
-            mark(&entry, None);
-            return;
-        }
+        let step = {
+            let model = imp.model.borrow();
+            model.tabs.spn_step(&model.draft, &entry.text())
+        };
+        let text = match step {
+            SpnStep::Nothing => return,
+            SpnStep::Malformed(problem) => {
+                mark(&entry, Some(&problem));
+                return;
+            }
+            SpnStep::Present => {
+                entry.set_text("");
+                mark(&entry, None);
+                return;
+            }
+            SpnStep::Check(text) => text,
+        };
         entry.set_sensitive(false);
-        let (reader, dn, weak) = (
-            self.source().reader(&self.dn()),
-            self.dn(),
-            self.downgrade(),
-        );
+        let (source, dn, weak) = (self.source(), self.dn(), self.downgrade());
         let asked = text.clone();
         self.tabs_busy(true);
         glib::spawn_future_local(async move {
-            let owners = gio::spawn_blocking(move || at::spn_owners(&reader, &asked, &dn)).await;
+            let owners =
+                gio::spawn_blocking(move || st::find_spn_owners(source.as_ref(), &dn, &asked))
+                    .await;
             let Some(sheet) = weak.upgrade() else { return };
             sheet.tabs_busy(false);
             let imp = sheet.imp();
             imp.spn_entry.set_sensitive(true);
-            match owners {
-                Ok(Ok(owners)) if !owners.is_empty() => {
-                    let names: Vec<String> = owners.iter().map(|o| name_from_dn(o)).collect();
-                    mark(
-                        &imp.spn_entry,
-                        Some(&fill(
-                            &tr("“{spn}” is already used by {comptes}: two accounts with the same name break Kerberos for this service."),
-                            &[("spn", &text), ("comptes", &names.join(", "))],
-                        )),
-                    );
+            match st::spn_checked(owners.ok(), &text) {
+                SpnChecked::Refused(problem) => {
+                    mark(&imp.spn_entry, Some(&problem));
                     return;
                 }
-                Ok(Ok(_)) => {}
-                _ => imp.toasts.add_toast(adw::Toast::new(&tr(
-                    "The global catalog could not be reached: the name is added without checking the forest.",
-                ))),
+                SpnChecked::Add { warning } => {
+                    if let Some(warning) = warning {
+                        imp.toasts.add_toast(adw::Toast::new(&warning));
+                    }
+                }
             }
             mark(&imp.spn_entry, None);
             imp.spn_entry.set_text("");
-            let origin = sheet.tabs_origin(at::SPN);
-            let mut wanted = texts(&sheet.tabs_current(at::SPN, &origin));
-            wanted.push(text);
-            sheet.tabs_edit(at::SPN, false, origin, values_of(&wanted));
+            let kept = {
+                let mut model = imp.model.borrow_mut();
+                let model = &mut *model;
+                model.tabs.add_spn(&mut model.draft, &text)
+            };
+            sheet.tabs_done(kept);
         });
     }
 
     fn tabs_busy(&self, started: bool) {
-        let mut tabs = self.imp().tabs.borrow_mut();
-        tabs.pending = if started {
-            tabs.pending + 1
-        } else {
-            tabs.pending.saturating_sub(1)
-        };
+        self.imp().model.borrow_mut().tabs.busy(started);
     }
 
     /// A reading of the tabs is in flight (trials: the inputs and « Apply » wait).
     pub fn trial_busy(&self) -> bool {
-        self.imp().tabs.borrow().pending > 0
+        self.imp().model.borrow().tabs.pending > 0
     }
 
     /// Inputs of a trial for the tabs (`trial_input`); false if `name` is not one of them.
@@ -631,7 +421,7 @@ impl Sheet {
         let imp = self.imp();
         match name {
             "heures" => {
-                if let Some(hours) = local_hours(value, local_offset_seconds()) {
+                if let Some(hours) = st::local_hours(value, local_offset_seconds()) {
                     self.tabs_set_hours(&hours);
                 }
             }
@@ -669,32 +459,6 @@ impl Sheet {
     }
 }
 
-/// Hours allowed in local time, as a trial gives them: `DAYS:HOURS`, days 1 (Monday) to 7
-/// (Sunday) and hours of the day, each `first-last` (the last hour excluded) or one number;
-/// the rest of the week denied, as the grid would make it (`1-5:8-18`).
-pub fn local_hours(spec: &str, offset_seconds: i64) -> Option<LogonHours> {
-    let (days, hours) = spec.split_once(':')?;
-    let range = |text: &str| -> Option<(usize, usize)> {
-        match text.split_once('-') {
-            Some((a, b)) => Some((a.trim().parse().ok()?, b.trim().parse().ok()?)),
-            None => {
-                let n: usize = text.trim().parse().ok()?;
-                Some((n, n))
-            }
-        }
-    };
-    let ((first_day, last_day), (from, to)) = (range(days)?, range(hours)?);
-    let offset = logon_hours::offset_hours(offset_seconds);
-    let mut chosen = LogonHours::none();
-    for iso in first_day..=last_day {
-        let day = iso % 7;
-        for hour in from..to.min(24) {
-            chosen.set_local(day, hour, offset, true);
-        }
-    }
-    Some(chosen)
-}
-
 /// Marks an entry as refused (`problem`), or clears the mark.
 fn mark(entry: &adw::EntryRow, problem: Option<&str>) {
     match problem {
@@ -709,12 +473,8 @@ fn mark(entry: &adw::EntryRow, problem: Option<&str>) {
     }
 }
 
-/// Rows `(title, subtitle, key)` in a boxed list; `remove`: a button per row, given the key.
-fn fill_list(
-    list: &gtk::ListBox,
-    rows: &[(String, String, String)],
-    remove: Option<Box<dyn Fn(String)>>,
-) {
+/// Rows in a boxed list; `remove`: a button per row, given the key of the row.
+fn fill_list(list: &gtk::ListBox, rows: &[TabRow], remove: Option<Box<dyn Fn(String)>>) {
     list.remove_all();
     if rows.is_empty() {
         let row = adw::ActionRow::builder().title(tr("None")).build();
@@ -723,7 +483,12 @@ fn fill_list(
         return;
     }
     let remove = remove.map(std::rc::Rc::new);
-    for (title, subtitle, key) in rows {
+    for TabRow {
+        title,
+        subtitle,
+        key,
+    } in rows
+    {
         let row = adw::ActionRow::builder()
             .title(glib::markup_escape_text(title).as_str())
             .subtitle(glib::markup_escape_text(subtitle).as_str())
@@ -733,7 +498,7 @@ fn fill_list(
             let button = gtk::Button::from_icon_name("list-remove-symbolic");
             button.set_valign(gtk::Align::Center);
             button.add_css_class("flat");
-            let label = fill(&tr("Remove “{nom}”"), &[("nom", title)]);
+            let label = st::remove_label(title);
             button.set_tooltip_text(Some(&label));
             button.update_property(&[gtk::accessible::Property::Label(&label)]);
             let (remove, key) = (remove.clone(), key.clone());
@@ -751,7 +516,10 @@ pub fn logon_hours_dialog(
     read_only: bool,
     done: Box<dyn Fn(LogonHours)>,
 ) -> adw::Dialog {
-    let offset = logon_hours::offset_hours(offset_seconds);
+    let model = std::rc::Rc::new(std::cell::RefCell::new(HoursGrid::new(
+        hours,
+        offset_seconds,
+    )));
     let dialog = adw::Dialog::builder()
         .title(tr("Logon Hours"))
         .content_width(1080)
@@ -765,12 +533,7 @@ pub fn logon_hours_dialog(
     body.set_margin_bottom(18);
     body.set_margin_start(18);
     body.set_margin_end(18);
-    let explanation = gtk::Label::new(Some(&fill(
-        &tr(
-            "Hours in the local time of this computer ({offset}). The directory keeps them in UTC: seen from another time zone, the same restriction is shown shifted.",
-        ),
-        &[("offset", &offset_text(offset_seconds))],
-    )));
+    let explanation = gtk::Label::new(Some(&model.borrow().explanation()));
     explanation.set_wrap(true);
     explanation.set_xalign(0.0);
     explanation.add_css_class("dim-label");
@@ -781,12 +544,13 @@ pub fn logon_hours_dialog(
         .halign(gtk::Align::Center)
         .build();
     let cells: std::rc::Rc<Vec<(usize, usize, gtk::ToggleButton)>> = std::rc::Rc::new(
-        DAYS.iter()
+        st::DAYS
+            .iter()
             .enumerate()
             .flat_map(|(row, &day)| (0..24).map(move |hour| (row, day, hour)))
             .map(|(row, day, hour)| {
                 let cell = gtk::ToggleButton::builder()
-                    .active(hours.local(day, hour, offset))
+                    .active(model.borrow().allowed(day, hour))
                     .width_request(28)
                     .height_request(28)
                     .sensitive(!read_only)
@@ -800,15 +564,12 @@ pub fn logon_hours_dialog(
                     }
                 };
                 paint(&cell);
-                cell.connect_toggled(paint);
-                let label = fill(
-                    &tr("{jour}, {de}:00 to {a}:00"),
-                    &[
-                        ("jour", &day_name(day)),
-                        ("de", &format!("{hour:02}")),
-                        ("a", &format!("{:02}", hour + 1)),
-                    ],
-                );
+                let grid_model = model.clone();
+                cell.connect_toggled(move |cell| {
+                    grid_model.borrow_mut().set(day, hour, cell.is_active());
+                    paint(cell);
+                });
+                let label = st::cell_label(day, hour);
                 cell.set_tooltip_text(Some(&label));
                 cell.update_property(&[gtk::accessible::Property::Label(&label)]);
                 grid.attach(
@@ -830,23 +591,18 @@ pub fn logon_hours_dialog(
         label.set_width_chars(2);
         grid.attach(&label, i32::try_from(hour).unwrap_or(0) + 1, 0, 1, 1);
     }
-    for (row, &day) in DAYS.iter().enumerate() {
-        let button = gtk::Button::with_label(&day_name(day));
+    for (row, &day) in st::DAYS.iter().enumerate() {
+        let button = gtk::Button::with_label(&st::day_name(day));
         button.add_css_class("flat");
         button.set_halign(gtk::Align::End);
-        let label = fill(&tr("All of {jour}"), &[("jour", &day_name(day))]);
+        let label = st::whole_day_label(day);
         button.set_tooltip_text(Some(&label));
         button.update_property(&[gtk::accessible::Property::Label(&label)]);
         button.set_sensitive(!read_only);
-        let cells = cells.clone();
+        let (cells, model) = (cells.clone(), model.clone());
         button.connect_clicked(move |_| {
-            let chosen: Vec<&gtk::ToggleButton> = cells
-                .iter()
-                .filter(|(d, _, _)| *d == day)
-                .map(|(_, _, c)| c)
-                .collect();
-            let on = !chosen.iter().all(|c| c.is_active());
-            for c in chosen {
+            let on = model.borrow_mut().toggle_day(day);
+            for (_, _, c) in cells.iter().filter(|(d, _, _)| *d == day) {
                 c.set_active(on);
             }
         });
@@ -864,8 +620,9 @@ pub fn logon_hours_dialog(
         let button = gtk::Button::with_label(&text);
         button.add_css_class("pill");
         button.set_sensitive(!read_only);
-        let cells = cells.clone();
+        let (cells, model) = (cells.clone(), model.clone());
         button.connect_clicked(move |_| {
+            model.borrow_mut().set_all(on);
             for (_, _, c) in cells.iter() {
                 c.set_active(on);
             }
@@ -884,12 +641,9 @@ pub fn logon_hours_dialog(
         header.pack_start(&cancel);
         let ok = gtk::Button::with_label(&tr("OK"));
         ok.add_css_class("suggested-action");
-        let (weak, cells) = (dialog.downgrade(), cells.clone());
+        let (weak, model) = (dialog.downgrade(), model.clone());
         ok.connect_clicked(move |_| {
-            let mut chosen = hours;
-            for (day, hour, cell) in cells.iter() {
-                chosen.set_local(*day, *hour, offset, cell.is_active());
-            }
+            let chosen = model.borrow().chosen();
             done(chosen);
             if let Some(d) = weak.upgrade() {
                 d.close();
@@ -936,9 +690,7 @@ pub fn services_dialog(
     search.update_property(&[gtk::accessible::Property::Label(&tr(
         "Name of a user or computer",
     ))]);
-    let status = gtk::Label::new(Some(&tr(
-        "Type the beginning of the name of the account that offers the service.",
-    )));
+    let status = gtk::Label::new(Some(&ServicePicker::invitation()));
     status.set_wrap(true);
     status.set_xalign(0.0);
     status.add_css_class("dim-label");
@@ -959,70 +711,48 @@ pub fn services_dialog(
     view.set_content(Some(&body));
     dialog.set_child(Some(&view));
 
-    type Checks = std::rc::Rc<std::cell::RefCell<Vec<(String, gtk::CheckButton)>>>;
-    let checks: Checks = std::rc::Rc::default();
-    let generation = std::rc::Rc::new(std::cell::Cell::new(0u64));
+    let picker: std::rc::Rc<std::cell::RefCell<ServicePicker>> = std::rc::Rc::default();
     {
-        let (list, status, checks, add) =
-            (list.clone(), status.clone(), checks.clone(), add.clone());
+        let (list, status, picker, add) =
+            (list.clone(), status.clone(), picker.clone(), add.clone());
         search.connect_search_changed(move |entry| {
-            let text = entry.text().trim().to_owned();
-            let asked = generation.get() + 1;
-            generation.set(asked);
+            let search = picker.borrow_mut().search(&entry.text());
             list.remove_all();
-            checks.borrow_mut().clear();
             add.set_sensitive(false);
-            if text.is_empty() {
+            let Some((asked, text)) = search else {
                 return;
-            }
-            status.set_label(&tr("Searching…"));
+            };
+            status.set_label(&ServicePicker::searching());
             let domain = reader.profile().domain.clone();
-            let (reader, list, status, checks, add, generation) = (
+            let (reader, list, status, picker, add) = (
                 reader.clone(),
                 list.clone(),
                 status.clone(),
-                checks.clone(),
+                picker.clone(),
                 add.clone(),
-                generation.clone(),
             );
             glib::spawn_future_local(async move {
-                let found = gio::spawn_blocking(move || at::service_accounts(&reader, &text)).await;
-                if generation.get() != asked {
+                let found = gio::spawn_blocking(move || ServicePicker::find(&reader, &text)).await;
+                let Ok(found) = found else { return };
+                let Some(found) = picker.borrow_mut().found(asked, found, &domain) else {
                     return;
-                }
-                let accounts = match found {
-                    Ok(Ok(accounts)) => accounts,
-                    Ok(Err(e)) => {
-                        status.set_label(&errors::membership_message(&e, &domain));
-                        return;
-                    }
-                    Err(_) => return,
                 };
-                let n: usize = accounts.iter().map(|a| a.spns.len()).sum();
-                status.set_label(&if n == 0 {
-                    tr("No account with services matches.")
-                } else {
-                    tr("Tick the services, then Add.")
-                });
-                for account in accounts {
-                    for spn in &account.spns {
-                        let check = gtk::CheckButton::new();
-                        check.set_valign(gtk::Align::Center);
-                        let row = adw::ActionRow::builder()
-                            .title(glib::markup_escape_text(spn).as_str())
-                            .subtitle(glib::markup_escape_text(&account.name).as_str())
-                            .activatable_widget(&check)
-                            .build();
-                        row.add_prefix(&check);
-                        let (checks_for, add_for) = (checks.clone(), add.clone());
-                        check.connect_toggled(move |_| {
-                            add_for.set_sensitive(
-                                checks_for.borrow().iter().any(|(_, c)| c.is_active()),
-                            );
-                        });
-                        checks.borrow_mut().push((spn.clone(), check));
-                        list.append(&row);
-                    }
+                status.set_label(&found.status);
+                for (position, service) in found.rows.iter().enumerate() {
+                    let check = gtk::CheckButton::new();
+                    check.set_valign(gtk::Align::Center);
+                    let row = adw::ActionRow::builder()
+                        .title(glib::markup_escape_text(&service.spn).as_str())
+                        .subtitle(glib::markup_escape_text(&service.account).as_str())
+                        .activatable_widget(&check)
+                        .build();
+                    row.add_prefix(&check);
+                    let (picker_for, add_for) = (picker.clone(), add.clone());
+                    check.connect_toggled(move |check| {
+                        let any = picker_for.borrow_mut().tick(position, check.is_active());
+                        add_for.set_sensitive(any);
+                    });
+                    list.append(&row);
                 }
             });
         });
@@ -1035,12 +765,7 @@ pub fn services_dialog(
     });
     let weak = dialog.downgrade();
     add.connect_clicked(move |_| {
-        let chosen: Vec<String> = checks
-            .borrow()
-            .iter()
-            .filter(|(_, c)| c.is_active())
-            .map(|(s, _)| s.clone())
-            .collect();
+        let chosen = picker.borrow().chosen();
         done(chosen);
         if let Some(d) = weak.upgrade() {
             d.close();
@@ -1051,7 +776,10 @@ pub fn services_dialog(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use annuaire_codecs::logon_hours::LogonHours;
+    use annuaire_views::sheet_tabs::{
+        DAYS, day_name, hours_summary, hours_value, local_hours, offset_text,
+    };
 
     #[test]
     fn offsets_and_summaries() {

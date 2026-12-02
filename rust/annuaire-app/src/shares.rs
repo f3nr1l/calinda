@@ -16,7 +16,6 @@
 //! Read-only profile: the list only.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -24,13 +23,8 @@ use adw::prelude::*;
 use adw::subclass::prelude::*;
 use annuaire_codecs::Sid;
 use annuaire_core::cache::Source;
-use annuaire_core::changes::{Changeset, Operation, Report, ShareSpec};
-use annuaire_core::file_servers::{self, Kind};
-use annuaire_core::search::{PAGE_SIZE, Search};
-use annuaire_core::session::Scope;
-use annuaire_core::share_write::{self as sw, Shares};
+use annuaire_core::changes::{Report, ShareSpec};
 use annuaire_core::source::Item;
-use annuaire_core::srvsvc::{self, Share, flags};
 use annuaire_core::sysvol::Protection;
 use gtk::{gio, glib};
 
@@ -38,10 +32,13 @@ use crate::delegation::{MAX_RESULTS, candidate_row, object_sid};
 use crate::errors;
 use crate::feed::Feed;
 use crate::gpo_dialogs::count_text;
-use crate::i18n::{fill, tr, tr_n};
+use crate::i18n::tr;
 use crate::scope::TemplateScope;
 use crate::security_views as sv;
-use crate::share_views::{self as shv, Names, ShareEntry, ShareLevel};
+use crate::share_form::{
+    self as sf, Known, LevelChoice, Listing, PermissionsForm, ShareForm, ShareInput, ShareRow,
+};
+use crate::share_views::Names;
 use crate::sheet_views::{self as sheet, ElementView};
 use crate::writes::{self, Options};
 
@@ -56,50 +53,6 @@ type Finished = Rc<dyn Fn(Option<&Report>)>;
 
 /// What follows a share read again.
 type Then = Box<dyn FnOnce(&SharesWindow, ShareSpec)>;
-
-/// A share of the list: as listed, with its options (`SHARE_INFO_1005`, disk shares only).
-#[derive(Debug, Clone)]
-pub struct Listed {
-    pub share: Share,
-    pub flags: u32,
-}
-
-/// A file server offered: its DNS name and what is known of it.
-#[derive(Debug, Clone)]
-pub struct Known {
-    name: String,
-    about: String,
-}
-
-impl Known {
-    /// A server offered, described by why it is (`file_servers::Kind`).
-    fn of(offered: file_servers::Offered) -> Self {
-        let system = offered.system;
-        let about = match offered.kind {
-            Kind::DomainController if system.is_empty() => tr("Domain controller"),
-            Kind::DomainController => {
-                fill(&tr("{systeme}, domain controller"), &[("systeme", &system)])
-            }
-            Kind::Server => system,
-            Kind::FileService if system.is_empty() => {
-                tr("Domain member, operating system not declared")
-            }
-            Kind::FileService => system,
-            Kind::Remembered => tr("Opened before"),
-        };
-        Self {
-            name: offered.name,
-            about,
-        }
-    }
-
-    fn remembered(name: String) -> Self {
-        Self {
-            name,
-            about: tr("Opened before"),
-        }
-    }
-}
 
 fn protection(source: &Arc<dyn Source>) -> Protection {
     Protection::of_profile(source.profile().smb2_signing)
@@ -154,15 +107,12 @@ mod imp {
         pub source: OnceCell<Arc<dyn Source>>,
         /// The server whose shares are shown (or being read).
         pub server: RefCell<Option<String>>,
-        pub shares: RefCell<Vec<Listed>>,
-        pub names: RefCell<Names>,
+        /// What was read of it (`share_form::Listing`): its shares, the names of their SIDs,
+        /// and whether it is a Samba server whose registry configuration the account opens.
+        pub listing: RefCell<Listing>,
         pub known: RefCell<Vec<Known>>,
         pub special_rows: RefCell<Vec<adw::ActionRow>>,
         pub generation: Cell<u64>,
-        /// The server is a Samba server, whose registry configuration the account opens
-        /// (J8.7): the options of the shares it holds are written, those of smb.conf kept.
-        pub samba: Cell<bool>,
-        pub registry: Cell<bool>,
     }
 
     impl std::fmt::Debug for SharesWindow {
@@ -345,60 +295,14 @@ impl SharesWindow {
         };
         let (connection, weak) = (context.connection.clone(), self.downgrade());
         glib::spawn_future_local(async move {
-            let read = gio::spawn_blocking(move || {
-                let base = connection
-                    .run(true, |link| {
-                        Ok(link.state.root_dse.default_naming_context.clone())
-                    })
-                    .map_err(|e| format!("{e:?}"))?;
-                let search = Search {
-                    base,
-                    scope: Scope::Subtree,
-                    filter: file_servers::FILTER.into(),
-                    attributes: file_servers::ATTRIBUTES.map(str::to_owned).to_vec(),
-                    page_size: PAGE_SIZE,
-                    sd_flags: None,
-                    controls: Vec::new(),
-                };
-                let mut found = Vec::new();
-                annuaire_core::source::search_blocking(&connection, search, &mut |page| {
-                    for entry in page {
-                        let text = |a: &str| {
-                            entry
-                                .values(a)
-                                .first()
-                                .map(|v| String::from_utf8_lossy(v).into_owned())
-                                .unwrap_or_default()
-                        };
-                        let spns: Vec<String> = entry
-                            .values("servicePrincipalName")
-                            .iter()
-                            .map(|v| String::from_utf8_lossy(v).into_owned())
-                            .collect();
-                        found.extend(file_servers::classify(
-                            &text("dNSHostName"),
-                            &text("operatingSystem"),
-                            text("userAccountControl").parse().unwrap_or_default(),
-                            &spns,
-                        ));
-                    }
-                    true
-                })
-                .map(|()| found)
-                .map_err(|e| format!("{e:?}"))
-            })
-            .await;
+            let read = gio::spawn_blocking(move || sf::read_servers(&connection)).await;
             let Some(window) = weak.upgrade() else { return };
             // A directory that cannot be read leaves the servers of the profile and the
             // field: the error of the server itself says more.
             if let Ok(Ok(found)) = read {
                 let imp = window.imp();
-                let remembered: Vec<String> =
-                    imp.known.borrow().iter().map(|k| k.name.clone()).collect();
-                *imp.known.borrow_mut() = file_servers::offered(found, &remembered)
-                    .into_iter()
-                    .map(Known::of)
-                    .collect();
+                let offered = sf::offered(found, &imp.known.borrow());
+                *imp.known.borrow_mut() = offered;
                 window.show_known();
             }
         });
@@ -433,8 +337,7 @@ impl SharesWindow {
 
     /// Lists the shares of `server`.
     pub fn open_server(&self, server: &str) {
-        let server = server.trim().trim_start_matches('\\').to_lowercase();
-        *self.imp().server.borrow_mut() = Some(server);
+        *self.imp().server.borrow_mut() = Some(sf::server_name(server));
         self.reload();
     }
 
@@ -460,68 +363,24 @@ impl SharesWindow {
         let (connection, weak) = (context.connection.clone(), self.downgrade());
         let target = server.clone();
         glib::spawn_future_local(async move {
-            let read = gio::spawn_blocking(move || {
-                let mut shares = Shares::new(protection);
-                let service = shares.service(&target)?;
-                let mut listed = Vec::new();
-                for share in service.shares()? {
-                    let flags = if share.is_disk() && share.level == 502 {
-                        service.share_flags(&share.name).unwrap_or(0)
-                    } else {
-                        0
-                    };
-                    listed.push(Listed { share, flags });
-                }
-                // A Samba server: the limit and the options of the shares of its registry
-                // configuration, which srvsvc does not give (J8.7).
-                let samba = shares.samba(&target).unwrap_or(false);
-                let registry = samba && matches!(shares.smbconf(&target), Ok(Some(_)));
-                if registry {
-                    for item in listed.iter_mut().filter(|l| l.share.is_disk()) {
-                        let mut spec = sw::spec_of(&item.share, item.flags);
-                        if sw::complete(&mut shares, &target, &mut spec).is_ok() {
-                            item.share.max_uses = spec.max_uses;
-                            item.flags = spec.flags;
-                        }
-                    }
-                }
-                shares.close();
-                // The SIDs named as the security tab names them; unnamed if the DC fails.
-                let sids: HashSet<Sid> = listed
-                    .iter()
-                    .filter_map(|l| l.share.descriptor.as_deref())
-                    .flat_map(descriptor_sids)
-                    .collect();
-                let names =
-                    annuaire_core::security::name_sids(&connection, sids).unwrap_or_default();
-                Ok::<_, srvsvc::Error>((listed, names, samba, registry))
-            })
-            .await;
+            let read =
+                gio::spawn_blocking(move || sf::list(&connection, &target, protection)).await;
             let Some(window) = weak.upgrade() else { return };
             let imp = window.imp();
             if generation != imp.generation.get() {
                 return;
             }
             match read {
-                Ok(Ok((listed, names, samba, registry))) => {
-                    imp.samba.set(samba);
-                    imp.registry.set(registry);
-                    *imp.shares.borrow_mut() = listed;
-                    *imp.names.borrow_mut() = names;
+                Ok(Ok(listing)) => {
+                    *imp.listing.borrow_mut() = listing;
                     window.remember(&server);
                     window.show();
                 }
                 Ok(Err(error)) => {
-                    let problem = errors::share_problem(&error, &server);
-                    imp.error.set_title(&fill(
-                        &tr("The shares of {serveur} cannot be read"),
-                        &[("serveur", &server)],
-                    ));
+                    let (title, description) = sf::list_failure(&error, &server);
+                    imp.error.set_title(&title);
                     imp.error
-                        .set_description(Some(&glib::markup_escape_text(&format!(
-                            "{}\n\n{}",
-                            problem.message, problem.detail
-                        ))));
+                        .set_description(Some(&glib::markup_escape_text(&description)));
                     imp.state.set_visible_child_name("erreur");
                 }
                 Err(_) => {}
@@ -550,22 +409,17 @@ impl SharesWindow {
         for row in imp.special_rows.take() {
             imp.special_row.remove(&row);
         }
-        let listed = imp.shares.borrow().clone();
-        let names = imp.names.borrow().clone();
-        let mut ordinary = 0;
-        let mut special = Vec::new();
-        for (index, item) in listed.iter().enumerate() {
-            if item.share.is_disk() && !item.share.is_special() {
-                imp.shares_list.append(&self.row(index, item, &names));
-                ordinary += 1;
-            } else {
-                special.push(item);
-            }
+        let ((ordinary, special), note) = {
+            let listing = imp.listing.borrow();
+            (listing.rows(), listing.note())
+        };
+        for share in &ordinary {
+            imp.shares_list.append(&self.row(share));
         }
-        for item in special {
+        for (name, subtitle) in special {
             let row = adw::ActionRow::builder()
-                .title(glib::markup_escape_text(&item.share.name).as_str())
-                .subtitle(glib::markup_escape_text(&special_subtitle(&item.share)).as_str())
+                .title(glib::markup_escape_text(&name).as_str())
+                .subtitle(glib::markup_escape_text(&subtitle).as_str())
                 .subtitle_lines(0)
                 .build();
             imp.special_row.add_row(&row);
@@ -574,28 +428,21 @@ impl SharesWindow {
         let n = imp.special_rows.borrow().len();
         imp.special_group.set_visible(n > 0);
         imp.shares_group
-            .set_description(Some(&glib::markup_escape_text(&if listed
-                .iter()
-                .any(|l| l.share.level != 502)
-            {
-                tr("This account may only list the shares: paths and permissions are not shown.")
-            } else {
-                String::new()
-            })));
-        imp.shares_list.set_visible(ordinary > 0);
-        imp.none_label.set_visible(ordinary == 0);
+            .set_description(Some(&glib::markup_escape_text(&note)));
+        imp.shares_list.set_visible(!ordinary.is_empty());
+        imp.none_label.set_visible(ordinary.is_empty());
         imp.new_button.set_sensitive(!self.read_only());
         imp.state.set_visible_child_name("contenu");
     }
 
-    fn row(&self, index: usize, item: &Listed, names: &Names) -> adw::ActionRow {
+    fn row(&self, share: &ShareRow) -> adw::ActionRow {
         let row = adw::ActionRow::builder()
-            .title(glib::markup_escape_text(&item.share.name).as_str())
-            .subtitle(glib::markup_escape_text(&share_subtitle(item, names)).as_str())
+            .title(glib::markup_escape_text(&share.name).as_str())
+            .subtitle(glib::markup_escape_text(&share.subtitle).as_str())
             .activatable(!self.read_only())
             .subtitle_lines(0)
             .build();
-        row.set_widget_name(&index.to_string());
+        row.set_widget_name(&share.index.to_string());
         // The folders and their NTFS permissions, read-only profile included (J8.4).
         let text = tr("Folders and NTFS permissions");
         let button = gtk::Button::builder()
@@ -606,9 +453,9 @@ impl SharesWindow {
         button.add_css_class("flat");
         button.update_property(&[gtk::accessible::Property::Label(&format!(
             "{text} : {}",
-            item.share.name
+            share.name
         ))]);
-        let (weak, name) = (self.downgrade(), item.share.name.clone());
+        let (weak, name) = (self.downgrade(), share.name.clone());
         button.connect_clicked(move |_| {
             if let Some(window) = weak.upgrade() {
                 window.folders(&name);
@@ -625,16 +472,16 @@ impl SharesWindow {
         button.add_css_class("flat");
         button.update_property(&[gtk::accessible::Property::Label(&format!(
             "{text} : {}",
-            item.share.name
+            share.name
         ))]);
-        let (weak, name) = (self.downgrade(), item.share.name.clone());
+        let (weak, name) = (self.downgrade(), share.name.clone());
         button.connect_clicked(move |_| {
             if let Some(window) = weak.upgrade() {
                 window.access(&name);
             }
         });
         row.add_suffix(&button);
-        if !self.read_only() && item.share.level == 502 {
+        if !self.read_only() && share.complete {
             type Handler = fn(&SharesWindow, String);
             let actions: [(&str, String, Handler); 3] = [
                 (
@@ -654,9 +501,9 @@ impl SharesWindow {
                 button.add_css_class("flat");
                 button.update_property(&[gtk::accessible::Property::Label(&format!(
                     "{text} : {}",
-                    item.share.name
+                    share.name
                 ))]);
-                let (weak, name) = (self.downgrade(), item.share.name.clone());
+                let (weak, name) = (self.downgrade(), share.name.clone());
                 button.connect_clicked(move |_| {
                     if let Some(window) = weak.upgrade() {
                         handler(&window, name.clone());
@@ -676,9 +523,7 @@ impl SharesWindow {
             .widget_name()
             .parse::<usize>()
             .ok()
-            .and_then(|i| self.imp().shares.borrow().get(i).cloned())
-            .filter(|l| l.share.level == 502)
-            .map(|l| l.share.name);
+            .and_then(|i| self.imp().listing.borrow().modifiable(i));
         if let Some(name) = name {
             self.edit(name);
         }
@@ -695,14 +540,18 @@ impl SharesWindow {
         })
     }
 
-    fn others(&self, except: Option<&str>) -> Vec<String> {
-        self.imp()
-            .shares
-            .borrow()
-            .iter()
-            .map(|l| l.share.name.to_lowercase())
-            .filter(|n| except.is_none_or(|e| !e.eq_ignore_ascii_case(n)))
-            .collect()
+    /// The dialog of a share, new (`origin` None) or read again.
+    fn share_dialog(&self, server: &str, origin: Option<ShareSpec>) -> ShareDialog {
+        let listing = self.imp().listing.borrow();
+        let kept = listing.options_kept(origin.as_ref());
+        let others = listing.others(origin.as_ref().map(|o| o.name.as_str()));
+        ShareDialog::new(
+            ShareForm::new(server, origin, others),
+            &listing.names,
+            listing.samba,
+            kept,
+            self.finished(),
+        )
     }
 
     fn new_share(&self) {
@@ -710,17 +559,7 @@ impl SharesWindow {
         if self.read_only() || writes::context(self).is_none() {
             return;
         }
-        let imp = self.imp();
-        ShareDialog::new(
-            server,
-            None,
-            self.others(None),
-            imp.names.borrow().clone(),
-            imp.samba.get(),
-            imp.samba.get() && !imp.registry.get(),
-            self.finished(),
-        )
-        .present(Some(self));
+        self.share_dialog(&server, None).present(Some(self));
     }
 
     /// The share read again just before a dialog or a deletion.
@@ -730,13 +569,8 @@ impl SharesWindow {
         let weak = self.downgrade();
         let target = server.clone();
         glib::spawn_future_local(async move {
-            let read = gio::spawn_blocking(move || {
-                let mut shares = Shares::new(protection);
-                let found = sw::read_share(&mut shares, &target, &name);
-                shares.close();
-                found
-            })
-            .await;
+            let read =
+                gio::spawn_blocking(move || sf::read_again(&target, &name, protection)).await;
             let Some(window) = weak.upgrade() else { return };
             match read {
                 Ok(Ok(Some(spec))) => then(&window, spec),
@@ -765,18 +599,9 @@ impl SharesWindow {
                 let Some(server) = window.server() else {
                     return;
                 };
-                // Options kept by Samba: a share of smb.conf (one of its registry has values).
-                let kept = window.imp().samba.get() && spec.registry.is_none();
-                ShareDialog::new(
-                    server,
-                    Some(spec.clone()),
-                    window.others(Some(&spec.name)),
-                    window.imp().names.borrow().clone(),
-                    window.imp().samba.get(),
-                    kept,
-                    window.finished(),
-                )
-                .present(Some(window));
+                window
+                    .share_dialog(&server, Some(spec))
+                    .present(Some(window));
             }),
         );
     }
@@ -788,11 +613,10 @@ impl SharesWindow {
                 let Some(server) = window.server() else {
                     return;
                 };
+                let names = window.imp().listing.borrow().names.clone();
                 PermissionsDialog::new(
                     window.source().clone(),
-                    server,
-                    spec,
-                    window.imp().names.borrow().clone(),
+                    PermissionsForm::new(&server, spec, names),
                     window.finished(),
                 )
                 .present(Some(window));
@@ -804,22 +628,13 @@ impl SharesWindow {
         self.read_again(
             name,
             Box::new(|window, spec| {
-                let Some(server) = window.server() else { return };
-                let unc = annuaire_core::changes::unc(&server, &spec.name, "");
-                let remarks = vec![
-                    fill(
-                        &tr("Deletion of the share {partage}: the folder {chemin} and its content stay on the server."),
-                        &[("partage", &unc), ("chemin", &spec.path)],
-                    ),
-                    tr("The open connections to the share are cut. Undoing recreates the share with its permissions and options."),
-                ];
+                let Some(server) = window.server() else {
+                    return;
+                };
                 let finished = window.finished();
                 writes::propose(
                     window,
-                    Changeset {
-                        operations: vec![Operation::delete_share(&server, spec)],
-                        remarks,
-                    },
+                    sf::deletion(&server, spec),
                     Options {
                         destructive: true,
                         finished: Some(Box::new(move |report| finished(report))),
@@ -936,63 +751,6 @@ impl SharesWindow {
     }
 }
 
-/// The SIDs of the ACEs of a descriptor.
-fn descriptor_sids(bytes: &[u8]) -> Vec<Sid> {
-    annuaire_codecs::sd::SecurityDescriptor::decode(bytes)
-        .ok()
-        .and_then(|d| d.dacl)
-        .map(|a| a.aces.iter().filter_map(|x| x.sid()).collect())
-        .unwrap_or_default()
-}
-
-/// Path, comment, permissions and options of a share, one per line.
-fn share_subtitle(item: &Listed, names: &Names) -> String {
-    let share = &item.share;
-    let mut lines = Vec::new();
-    if !share.path.is_empty() {
-        lines.push(share.path.clone());
-    }
-    if !share.remark.is_empty() {
-        lines.push(share.remark.clone());
-    }
-    if share.level == 502 {
-        lines.push(shv::share_permissions_summary(
-            share.descriptor.as_deref(),
-            Some(names),
-        ));
-        let mut options = Vec::new();
-        if item.flags != 0 {
-            options.push(shv::flags_text(item.flags));
-        }
-        if share.max_uses != u32::MAX {
-            options.push(fill(
-                &tr_n(
-                    "at most {n} connection",
-                    "at most {n} connections",
-                    u64::from(share.max_uses),
-                ),
-                &[("n", &share.max_uses.to_string())],
-            ));
-        }
-        if !options.is_empty() {
-            lines.push(options.join(", "));
-        }
-    }
-    lines.join("\n")
-}
-
-fn special_subtitle(share: &Share) -> String {
-    [
-        shv::kind_text(share),
-        share.path.clone(),
-        share.remark.clone(),
-    ]
-    .into_iter()
-    .filter(|t| !t.is_empty())
-    .collect::<Vec<_>>()
-    .join(" · ")
-}
-
 // --- The dialog of a share --------------------------------------------------------------------
 
 mod share_imp {
@@ -1027,9 +785,9 @@ mod share_imp {
         pub problems: TemplateChild<gtk::Label>,
         #[template_child]
         pub continue_button: TemplateChild<gtk::Button>,
-        pub server: RefCell<String>,
-        pub origin: RefCell<Option<ShareSpec>>,
-        pub others: RefCell<Vec<String>>,
+        /// The share being typed (`share_form::ShareForm`): what it starts from, what it
+        /// checks.
+        pub form: RefCell<Option<ShareForm>>,
         pub finished: RefCell<Option<Finished>>,
         pub spec: RefCell<Option<ShareSpec>>,
         pub ready: Cell<bool>,
@@ -1082,140 +840,65 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::ShortcutManager;
 }
 
-/// Offline caching of `SHARE_INFO_1005`, in the order of the choices of the dialog.
-const CACHING: [u32; 4] = [
-    flags::CSC_MANUAL,
-    flags::CSC_AUTO,
-    flags::CSC_VDO,
-    flags::CSC_NONE,
-];
-
 impl ShareDialog {
-    fn new(
-        server: String,
-        origin: Option<ShareSpec>,
-        others: Vec<String>,
-        names: Names,
-        samba: bool,
-        kept: bool,
-        finished: Finished,
-    ) -> Self {
+    fn new(form: ShareForm, names: &Names, samba: bool, kept: bool, finished: Finished) -> Self {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
         // Samba's « access based share enum » hides the share itself (ADR 0023 § 9).
         if samba {
-            imp.abe_switch.set_subtitle(&tr(
-                "Samba hides the share from the accounts its permissions refuse.",
-            ));
+            imp.abe_switch.set_subtitle(&sf::samba_enumeration_note());
         }
         // Said only where Samba keeps the options: a share of smb.conf (J8.7).
         if kept {
-            imp.options_group.set_description(Some(&tr(
-                "Samba takes the options of this share from smb.conf and keeps them: a change made here is then reported as not applied.",
-            )));
+            imp.options_group
+                .set_description(Some(&sf::options_kept_note()));
         }
-        *imp.server.borrow_mut() = server.clone();
-        *imp.others.borrow_mut() = others;
         *imp.finished.borrow_mut() = Some(finished);
-        match &origin {
-            Some(spec) => {
-                imp.title
-                    .set_subtitle(&glib::markup_escape_text(&annuaire_core::changes::unc(
-                        &server, &spec.name, "",
-                    )));
-                imp.name_entry.set_text(&spec.name);
-                imp.name_entry.set_editable(false);
-                imp.name_entry.set_tooltip_text(Some(&tr(
-                    "A share cannot be renamed: create another one and delete this one.",
-                )));
-                imp.path_entry.set_text(&spec.path);
-                imp.remark_entry.set_text(&spec.remark);
-                if spec.max_uses != u32::MAX {
-                    imp.limit_switch.set_active(true);
-                    imp.limit_spin.set_value(f64::from(spec.max_uses));
-                }
-                let csc = spec.flags & flags::CSC_MASK;
-                let index = CACHING.iter().position(|c| *c == csc).unwrap_or(0);
-                imp.caching_row.set_selected(index as u32);
-                imp.abe_switch
-                    .set_active(spec.flags & flags::ACCESS_BASED_DIRECTORY_ENUM != 0);
-                imp.permissions_row.set_title(&glib::markup_escape_text(
-                    &shv::share_permissions_summary(spec.descriptor.as_deref(), Some(&names)),
-                ));
-                imp.permissions_row
-                    .set_subtitle(&tr("Changed with “Permissions” in the list of the shares."));
-                dialog.set_focus(Some(&*imp.path_entry));
+        let (title, subtitle) = form.permissions(names);
+        if form.origin().is_some() {
+            let input = form.initial();
+            imp.title
+                .set_subtitle(&glib::markup_escape_text(&form.subtitle()));
+            imp.name_entry.set_text(&input.name);
+            imp.name_entry.set_editable(false);
+            imp.name_entry.set_tooltip_text(Some(&sf::rename_note()));
+            imp.path_entry.set_text(&input.path);
+            imp.remark_entry.set_text(&input.remark);
+            if let Some(limit) = input.limit {
+                imp.limit_switch.set_active(true);
+                imp.limit_spin.set_value(f64::from(limit));
             }
-            None => {
-                imp.title.set_subtitle(&fill(
-                    &tr("New share on {serveur}"),
-                    &[("serveur", &server)],
-                ));
-                imp.permissions_row
-                    .set_title(&shv::share_permissions_summary(None, None));
-                imp.permissions_row.set_subtitle(&tr(
-                    "Change them after the creation with “Permissions”. The NTFS permissions of the folder apply too.",
-                ));
-            }
+            imp.caching_row.set_selected(input.caching as u32);
+            imp.abe_switch.set_active(input.abe);
+            imp.permissions_row
+                .set_title(&glib::markup_escape_text(&title));
+            imp.permissions_row.set_subtitle(&subtitle);
+            dialog.set_focus(Some(&*imp.path_entry));
+        } else {
+            imp.title.set_subtitle(&form.subtitle());
+            imp.permissions_row.set_title(&title);
+            imp.permissions_row.set_subtitle(&subtitle);
         }
-        *imp.origin.borrow_mut() = origin;
+        *imp.form.borrow_mut() = Some(form);
         imp.ready.set(true);
         dialog.changed();
         dialog
     }
 
-    /// The share typed, or the reasons that prevent writing it.
-    fn read(&self) -> Result<ShareSpec, Vec<String>> {
+    /// What the fields hold.
+    fn input(&self) -> ShareInput {
         let imp = self.imp();
-        let mut errors = Vec::new();
-        let origin = imp.origin.borrow().clone();
-        let name = imp.name_entry.text().trim().to_owned();
-        if origin.is_none() {
-            if let Some(problem) = shv::share_name_problem(&name) {
-                errors.push(problem);
-            } else if imp.others.borrow().contains(&name.to_lowercase()) {
-                errors.push(tr("A share with this name already exists on this server."));
-            }
-        }
-        let path = imp.path_entry.text().trim().to_owned();
-        if path.is_empty() {
-            errors.push(tr("The folder on the server is not given."));
-        }
-        if !errors.is_empty() {
-            return Err(errors);
-        }
-        let base = origin.clone().unwrap_or(ShareSpec {
-            max_uses: u32::MAX,
-            ..ShareSpec::default()
-        });
-        let csc = CACHING
-            .get(imp.caching_row.selected() as usize)
-            .copied()
-            .unwrap_or(flags::CSC_MANUAL);
-        let abe = if imp.abe_switch.is_active() {
-            flags::ACCESS_BASED_DIRECTORY_ENUM
-        } else {
-            0
-        };
-        let spec = ShareSpec {
-            name: origin.as_ref().map_or(name, |o| o.name.clone()),
-            path,
+        ShareInput {
+            name: imp.name_entry.text().to_string(),
+            path: imp.path_entry.text().to_string(),
             remark: imp.remark_entry.text().to_string(),
-            max_uses: if imp.limit_switch.is_active() {
-                imp.limit_spin.value() as u32
-            } else {
-                u32::MAX
-            },
-            flags: (base.flags & !(flags::CSC_MASK | flags::ACCESS_BASED_DIRECTORY_ENUM))
-                | csc
-                | abe,
-            descriptor: base.descriptor.clone(),
-            registry: base.registry.clone(),
-        };
-        if origin.as_ref() == Some(&spec) {
-            return Err(vec![tr("Nothing has changed.")]);
+            limit: imp
+                .limit_switch
+                .is_active()
+                .then(|| imp.limit_spin.value() as u32),
+            caching: imp.caching_row.selected() as usize,
+            abe: imp.abe_switch.is_active(),
         }
-        Ok(spec)
     }
 
     fn changed(&self) {
@@ -1223,7 +906,10 @@ impl ShareDialog {
         if !imp.ready.get() {
             return;
         }
-        let read = self.read();
+        let input = self.input();
+        let Some(read) = imp.form.borrow().as_ref().map(|f| f.read(&input)) else {
+            return;
+        };
         let errors = read.as_ref().err().cloned().unwrap_or_default();
         imp.problems.set_label(&errors.join("\n"));
         imp.problems_group.set_visible(!errors.is_empty());
@@ -1237,24 +923,13 @@ impl ShareDialog {
         let Some(spec) = imp.spec.borrow().clone() else {
             return;
         };
-        let server = imp.server.borrow().clone();
-        let (operation, remarks) = match imp.origin.borrow().clone() {
-            None => (
-                Operation::add_share(&server, spec.clone()),
-                vec![fill(
-                    &tr("The folder {chemin} must exist on {serveur}: Calinda does not create it."),
-                    &[("chemin", &spec.path), ("serveur", &server)],
-                )],
-            ),
-            Some(origin) => (Operation::change_share(&server, origin, spec), Vec::new()),
+        let Some(changeset) = imp.form.borrow().as_ref().map(|f| f.changeset(spec)) else {
+            return;
         };
         let weak = self.downgrade();
         writes::propose(
             self,
-            Changeset {
-                operations: vec![operation],
-                remarks,
-            },
+            changeset,
             Options {
                 finished: Some(Box::new(move |report| {
                     if let Some(dialog) = weak.upgrade() {
@@ -1347,10 +1022,8 @@ mod rights_imp {
         #[template_child]
         pub continue_button: TemplateChild<gtk::Button>,
         pub source: OnceCell<Arc<dyn Source>>,
-        pub server: RefCell<String>,
-        pub before: RefCell<ShareSpec>,
-        pub entries: RefCell<Vec<ShareEntry>>,
-        pub names: RefCell<Names>,
+        /// The draft of the permissions (`share_form::PermissionsForm`).
+        pub form: RefCell<Option<PermissionsForm>>,
         pub finished: RefCell<Option<Finished>>,
         pub search: RefCell<Option<Rc<Feed>>>,
         pub received: RefCell<Vec<(ElementView, Option<Sid>)>>,
@@ -1423,42 +1096,14 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::ShortcutManager;
 }
 
-/// The choices of « Allowed » and « Denied »: none, then the three levels, then « Special
-/// permissions » when the mask read is none of them (kept as is).
-fn level_choices(current: Option<ShareLevel>) -> Vec<(Option<ShareLevel>, String)> {
-    let mut choices = vec![(None, tr("None"))];
-    choices.extend(
-        shv::SHARE_LEVELS
-            .iter()
-            .map(|l| (Some(*l), shv::share_level_text(*l))),
-    );
-    if current == Some(ShareLevel::Special) {
-        choices.push((current, shv::share_level_text(ShareLevel::Special)));
-    }
-    choices
-}
-
 impl PermissionsDialog {
-    fn new(
-        source: Arc<dyn Source>,
-        server: String,
-        before: ShareSpec,
-        names: Names,
-        finished: Finished,
-    ) -> Self {
+    fn new(source: Arc<dyn Source>, form: PermissionsForm, finished: Finished) -> Self {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
         let _ = imp.source.set(source);
         imp.title
-            .set_subtitle(&glib::markup_escape_text(&annuaire_core::changes::unc(
-                &server,
-                &before.name,
-                "",
-            )));
-        *imp.server.borrow_mut() = server;
-        *imp.entries.borrow_mut() = shv::share_entries(before.descriptor.as_deref());
-        *imp.before.borrow_mut() = before;
-        *imp.names.borrow_mut() = names;
+            .set_subtitle(&glib::markup_escape_text(&form.unc()));
+        *imp.form.borrow_mut() = Some(form);
         *imp.finished.borrow_mut() = Some(finished);
         let weak = dialog.downgrade();
         imp.candidates_list.connect_row_activated(move |_, row| {
@@ -1474,51 +1119,23 @@ impl PermissionsDialog {
         self.imp().source.get().expect("set by new").clone()
     }
 
+    /// `work` on the draft; it is borrowed for the time of `work`: no widget is touched from
+    /// it.
+    fn with_form<T>(&self, work: impl FnOnce(&mut PermissionsForm) -> T) -> Option<T> {
+        self.imp().form.borrow_mut().as_mut().map(work)
+    }
+
     fn show_entries(&self) {
         let imp = self.imp();
         empty(&imp.principals_list);
-        let entries = imp.entries.borrow().clone();
-        let names = imp.names.borrow().clone();
-        for (index, entry) in entries.iter().enumerate() {
-            let name = sv::sid_name(&entry.sid, Some(&names));
+        let rows = self.with_form(|f| f.rows()).unwrap_or_default();
+        for (index, entry) in rows.iter().enumerate() {
             let row = adw::ActionRow::builder()
-                .title(glib::markup_escape_text(&name).as_str())
-                .subtitle(entry.sid.to_string())
+                .title(glib::markup_escape_text(&entry.name).as_str())
+                .subtitle(entry.sid.as_str())
                 .build();
-            for (deny, label) in [(false, tr("Allowed")), (true, tr("Denied"))] {
-                let current = if deny { entry.deny } else { entry.allow };
-                let choices = level_choices(current);
-                let texts: Vec<&str> = choices.iter().map(|(_, t)| t.as_str()).collect();
-                let choice = gtk::DropDown::from_strings(&texts);
-                choice.set_valign(gtk::Align::Center);
-                choice.set_tooltip_text(Some(&label));
-                choice.update_property(&[gtk::accessible::Property::Label(&fill(
-                    &tr("{etat} for {nom}"),
-                    &[("etat", &label), ("nom", &name)],
-                ))]);
-                let selected = choices.iter().position(|(l, _)| *l == current).unwrap_or(0);
-                choice.set_selected(selected as u32);
-                let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
-                let caption = gtk::Label::new(Some(&label));
-                caption.add_css_class("caption");
-                caption.add_css_class("dim-label");
-                box_.append(&caption);
-                box_.append(&choice);
-                box_.set_valign(gtk::Align::Center);
-                let weak = self.downgrade();
-                choice.connect_selected_notify(move |d| {
-                    let Some(dialog) = weak.upgrade() else { return };
-                    let level = choices.get(d.selected() as usize).and_then(|(l, _)| *l);
-                    if let Some(e) = dialog.imp().entries.borrow_mut().get_mut(index) {
-                        if deny {
-                            e.deny = level;
-                        } else {
-                            e.allow = level;
-                        }
-                    }
-                    dialog.changed();
-                });
-                row.add_suffix(&box_);
+            for level in &entry.levels {
+                row.add_suffix(&self.level_choice(index, level));
             }
             let button = gtk::Button::builder()
                 .icon_name("list-remove-symbolic")
@@ -1526,36 +1143,49 @@ impl PermissionsDialog {
                 .tooltip_text(tr("Remove"))
                 .build();
             button.add_css_class("flat");
-            button.update_property(&[gtk::accessible::Property::Label(&fill(
-                &tr("Remove: {nom}"),
-                &[("nom", &name)],
-            ))]);
+            button.update_property(&[gtk::accessible::Property::Label(&entry.remove)]);
             let weak = self.downgrade();
             button.connect_clicked(move |_| {
                 if let Some(dialog) = weak.upgrade() {
-                    let mut entries = dialog.imp().entries.borrow_mut();
-                    if index < entries.len() {
-                        entries.remove(index);
-                    }
-                    drop(entries);
+                    dialog.with_form(|f| f.remove(index));
                     dialog.show_entries();
                 }
             });
             row.add_suffix(&button);
             imp.principals_list.append(&row);
         }
-        imp.principals_list.set_visible(!entries.is_empty());
+        imp.principals_list.set_visible(!rows.is_empty());
         self.changed();
     }
 
+    /// « Allowed » or « Denied » of the entry at `index`: its caption over its choice.
+    fn level_choice(&self, index: usize, level: &LevelChoice) -> gtk::Box {
+        let texts: Vec<&str> = level.choices.iter().map(|(_, t)| t.as_str()).collect();
+        let choice = gtk::DropDown::from_strings(&texts);
+        choice.set_valign(gtk::Align::Center);
+        choice.set_tooltip_text(Some(&level.label));
+        choice.update_property(&[gtk::accessible::Property::Label(&level.accessible)]);
+        choice.set_selected(level.selected as u32);
+        let box_ = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        let caption = gtk::Label::new(Some(&level.label));
+        caption.add_css_class("caption");
+        caption.add_css_class("dim-label");
+        box_.append(&caption);
+        box_.append(&choice);
+        box_.set_valign(gtk::Align::Center);
+        let weak = self.downgrade();
+        let (deny, choices) = (level.deny, level.choices.clone());
+        choice.connect_selected_notify(move |d| {
+            let Some(dialog) = weak.upgrade() else { return };
+            let chosen = choices.get(d.selected() as usize).and_then(|(l, _)| *l);
+            dialog.with_form(|f| f.set_level(index, deny, chosen));
+            dialog.changed();
+        });
+        box_
+    }
+
     fn add(&self, sid: Sid) {
-        let imp = self.imp();
-        let known = imp.entries.borrow().iter().any(|e| e.sid == sid);
-        if !known {
-            imp.entries
-                .borrow_mut()
-                .push(ShareEntry::new(sid, Some(ShareLevel::Read)));
-        }
+        self.with_form(|f| f.add(sid));
         self.show_entries();
     }
 
@@ -1565,29 +1195,12 @@ impl PermissionsDialog {
         }
     }
 
-    /// The descriptor of the choices, or why it cannot be written.
-    fn read(&self) -> Result<Vec<u8>, String> {
-        let imp = self.imp();
-        let before = imp.before.borrow();
-        let entries = imp.entries.borrow();
-        let Some(after) = shv::share_descriptor(before.descriptor.as_deref(), &entries) else {
-            return Err(tr("These permissions cannot be encoded."));
-        };
-        if sw::same_share_descriptor(before.descriptor.as_deref(), Some(&after)) {
-            return Err(tr("Nothing has changed."));
-        }
-        Ok(after)
-    }
-
     fn changed(&self) {
         let imp = self.imp();
-        let nobody = imp
-            .entries
-            .borrow()
-            .iter()
-            .all(|e| e.allow.is_none() || e.deny.is_some());
+        let Some((nobody, read)) = self.with_form(|f| (f.nobody(), f.read())) else {
+            return;
+        };
         imp.nobody_label.set_visible(nobody);
-        let read = self.read();
         let error = read.as_ref().err().cloned().unwrap_or_default();
         imp.problems.set_label(&error);
         imp.problems_group.set_visible(!error.is_empty());
@@ -1668,15 +1281,7 @@ impl PermissionsDialog {
         imp.principal_entry.set_text("");
         let (title, target) = (view.title.clone(), view.dn.clone());
         let name = move |dialog: &Self, sid: Sid| {
-            dialog.imp().names.borrow_mut().insert(
-                sid,
-                annuaire_core::security::SidName {
-                    sid,
-                    name: title.clone(),
-                    dn: target.clone(),
-                    classes: Vec::new(),
-                },
-            );
+            dialog.with_form(|f| f.add_name(sid, &title, &target));
             dialog.add(sid);
         };
         if let Some(sid) = sid {
@@ -1716,31 +1321,16 @@ impl PermissionsDialog {
 
     fn proceed(&self) {
         self.changed();
-        let imp = self.imp();
-        let Some(descriptor) = imp.after.borrow().clone() else {
+        let Some(descriptor) = self.imp().after.borrow().clone() else {
             return;
         };
-        let before = imp.before.borrow().clone();
-        let server = imp.server.borrow().clone();
-        let mut after = before.clone();
-        after.descriptor = Some(descriptor);
-        let unc = annuaire_core::changes::unc(&server, &before.name, "");
-        let mut remarks = vec![fill(
-            &tr(
-                "Permissions of the share {partage}; the NTFS permissions of its folder do not change.",
-            ),
-            &[("partage", &unc)],
-        )];
-        if imp.nobody_label.is_visible() {
-            remarks.push(tr("Nobody will be able to open the share."));
-        }
+        let Some(changeset) = self.with_form(|f| f.changeset(descriptor)) else {
+            return;
+        };
         let weak = self.downgrade();
         writes::propose(
             self,
-            Changeset {
-                operations: vec![Operation::change_share(&server, before, after)],
-                remarks,
-            },
+            changeset,
             Options {
                 finished: Some(Box::new(move |report| {
                     if let Some(dialog) = weak.upgrade() {
@@ -1765,22 +1355,7 @@ impl PermissionsDialog {
 
     /// The groups and accounts shown, with their levels (trials).
     pub fn trial_rows(&self) -> Vec<String> {
-        let names = self.imp().names.borrow().clone();
-        self.imp()
-            .entries
-            .borrow()
-            .iter()
-            .map(|e| {
-                let level =
-                    |l: Option<ShareLevel>| l.map_or_else(|| "-".into(), shv::share_level_text);
-                format!(
-                    "{} | {} | {}",
-                    sv::sid_name(&e.sid, Some(&names)),
-                    level(e.allow),
-                    level(e.deny)
-                )
-            })
-            .collect()
+        self.with_form(|f| f.lines()).unwrap_or_default()
     }
 
     /// Adds a well-known identity with Read, or removes every entry of `sid`; then continues
@@ -1790,7 +1365,7 @@ impl PermissionsDialog {
             self.add_well_known(sid);
         }
         if let Some(sid) = remove.and_then(|s| s.parse::<Sid>().ok()) {
-            self.imp().entries.borrow_mut().retain(|e| e.sid != sid);
+            self.with_form(|f| f.remove_sid(&sid));
             self.show_entries();
         }
         if proceed {

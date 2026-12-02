@@ -19,6 +19,7 @@ RACINE=$(cd "$(dirname "$0")/../.." && pwd)
 O=$(realpath -m "$1")
 OBJET=$2
 BINAIRE=${ANNUAIRE_BINAIRE:-/usr/bin/calinda}
+. "$RACINE"/tests/interface/commun.sh
 
 if [ -z "${ESSAI_DANS_SESSION:-}" ]; then
     mkdir -p -m 700 "$O"/run "$O"/cache "$O"/etat "$O"/config/glib-2.0/settings
@@ -32,13 +33,7 @@ EOF
         GDK_DEBUG=no-portals GIO_USE_VFS=local LANG=fr_FR.UTF-8 LC_ALL=fr_FR.UTF-8 \
         ESSAI_DANS_SESSION=1
     unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS
-    exec dbus-run-session -- bash -c '
-        /usr/libexec/at-spi-bus-launcher --launch-immediately >"$1"/atspi.log 2>&1 &
-        sleep 1; /usr/libexec/at-spi2-registryd >>"$1"/atspi.log 2>&1 &
-        mutter --headless --no-x11 --wayland-display=essai-parcours \
-            --virtual-monitor 1600x1000 >"$1"/mutter.log 2>&1 &
-        sleep 2; export WAYLAND_DISPLAY=essai-parcours; exec "$0" "$1" "$2"
-    ' "$0" "$O" "$OBJET"
+    entrer_en_session "$0" "$O" "$OBJET"
 fi
 
 A=$RACINE/tests/interface/arbre_atspi.py
@@ -55,13 +50,13 @@ lancer() { # $1 = nom de l'étape (journal de l'application)
             >/dev/null 2>&1 && break
     done
     sleep 1
-    APP_PID=$(pgrep -n -f "^$BINAIRE$")
+    APP_PID=$(pid_appli)
 }
 win() { gdbus call --session --dest $DEST --object-path $OBJ/window/1 \
     --method org.gtk.Actions.Activate "$@" >/dev/null; }
 domaine() { win ouvrir-profil '[<"lab.test">]' '{}'; sleep 6; }
 releve() { python3 "$A" releve "$APP_PID" "$O/$1.txt" "${@:2}" 2>>"$O"/releve.log; }
-arreter() { kill "$APP_PID" 2>/dev/null; sleep 2; }
+arreter() { [ -n "$APP_PID" ] && kill "$APP_PID" 2>/dev/null; sleep 2; }
 constat() { # $1 = étape, $2 = vrai ou faux
     if [ "$2" = vrai ]; then echo "$1 : ok" >> "$O"/bilan.txt
     else echo "$1 : ÉCHEC" >> "$O"/bilan.txt; FAUTES=$((FAUTES + 1)); fi
@@ -117,7 +112,6 @@ releve gpo
 arreter
 constat "fenêtre GPO" "$(vu gpo.txt 'Default Domain Policy')"
 
-# Ancré au début : le motif figure aussi dans la ligne de commande de dbus-run-session.
-pkill -f "^mutter --headless --no-x11 --wayland-display=essai-parcours"
+quitter_session "$O"
 cat "$O"/bilan.txt
 exit $((FAUTES > 0))

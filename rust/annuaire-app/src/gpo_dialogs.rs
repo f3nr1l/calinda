@@ -18,7 +18,7 @@ use adw::subclass::prelude::*;
 use annuaire_codecs::Sid;
 use annuaire_core::cache::Source;
 use annuaire_core::gpo::Gpo;
-use annuaire_core::gpo_backup::{self, Backup};
+use annuaire_core::gpo_backup::Backup;
 use annuaire_core::gpo_write::GpoError;
 use annuaire_core::source::Item;
 use gtk::{gio, glib};
@@ -26,12 +26,19 @@ use gtk::{gio, glib};
 use crate::delegation::{MAX_RESULTS, candidate_row, object_sid};
 use crate::errors;
 use crate::feed::Feed;
-use crate::gpo_views as gv;
-use crate::i18n::{fill, tr, tr_n};
+pub use crate::gpo_dialog_views::count_text;
+use crate::gpo_dialog_views::{
+    self as dv, Added, ArchiveChosen, BackupReport, FilteringDraft, LinkChoice, RestoreChoice,
+};
+use crate::i18n::tr;
 use crate::scope::TemplateScope;
 use crate::security_views as sv;
-use crate::sheet_views::{self as shv, ElementView};
+use crate::sheet_views as shv;
 use crate::writes;
+
+// The rows shown by the search and the count said under them (`gpo_dialog_views`) go by the
+// same limit.
+const _: () = assert!(MAX_RESULTS == dv::MAX_RESULTS);
 
 fn empty(list: &gtk::ListBox) {
     while let Some(child) = list.row_at_index(0) {
@@ -125,10 +132,9 @@ impl NameDialog {
     }
 
     fn proceed(&self) {
-        let name = self.imp().name_entry.text().trim().to_owned();
-        if name.is_empty() {
+        let Some(name) = dv::gpo_name(&self.imp().name_entry.text()) else {
             return;
-        }
+        };
         self.close();
         if let Some(chosen) = self.imp().chosen.get() {
             chosen(name);
@@ -163,7 +169,7 @@ mod link_imp {
         pub enforced_switch: TemplateChild<adw::SwitchRow>,
         #[template_child]
         pub continue_button: TemplateChild<gtk::Button>,
-        pub gpos: RefCell<Vec<Gpo>>,
+        pub choice: RefCell<LinkChoice>,
         pub chosen: OnceCell<LinkChosen>,
     }
 
@@ -233,26 +239,23 @@ glib::wrapper! {
 }
 
 impl LinkDialog {
-    pub fn new(container: &str, mut gpos: Vec<Gpo>, chosen: LinkChosen) -> Self {
+    pub fn new(container: &str, gpos: Vec<Gpo>, chosen: LinkChosen) -> Self {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
         imp.title.set_subtitle(container);
-        gpos.sort_by_cached_key(|g| g.name.to_lowercase());
-        for (index, gpo) in gpos.iter().enumerate() {
+        let choice = LinkChoice::new(gpos);
+        for (index, (title, subtitle)) in choice.rows().iter().enumerate() {
             // An AdwActionRow is already a row of the list: no nesting (`_LigneGpo`).
             let row = adw::ActionRow::builder()
-                .title(glib::markup_escape_text(&gpo.name).as_str())
-                .subtitle(
-                    glib::markup_escape_text(&fill(&tr("GUID {guid}"), &[("guid", &gpo.guid)]))
-                        .as_str(),
-                )
+                .title(glib::markup_escape_text(title).as_str())
+                .subtitle(glib::markup_escape_text(subtitle).as_str())
                 .activatable(true)
                 .build();
             row.add_prefix(&gtk::Image::from_icon_name("text-x-generic-symbolic"));
             row.set_widget_name(&index.to_string());
             imp.gpo_list.append(&row);
         }
-        *imp.gpos.borrow_mut() = gpos;
+        *imp.choice.borrow_mut() = choice;
         let _ = imp.chosen.set(chosen);
         let weak = dialog.downgrade();
         imp.gpo_list
@@ -262,15 +265,16 @@ impl LinkDialog {
 
     fn gpo_of(&self, row: &gtk::ListBoxRow) -> Option<Gpo> {
         let index: usize = row.widget_name().parse().ok()?;
-        self.imp().gpos.borrow().get(index).cloned()
+        self.imp().choice.borrow().gpo(index).cloned()
     }
 
     fn keep(&self, row: &gtk::ListBoxRow) -> bool {
-        let text = self.imp().filter_entry.text().trim().to_lowercase();
-        text.is_empty()
-            || self
-                .gpo_of(row)
-                .is_some_and(|g| g.name.to_lowercase().contains(&text))
+        let imp = self.imp();
+        let text = imp.filter_entry.text();
+        match row.widget_name().parse::<usize>() {
+            Ok(index) => imp.choice.borrow().keeps(index, &text),
+            Err(_) => text.trim().is_empty(),
+        }
     }
 
     /// Enter in the filter: the first visible GPO is chosen, the focus goes there (`activate_first`).
@@ -302,17 +306,17 @@ impl LinkDialog {
     /// Chooses the GPO named `name`, enforced or not, and continues (trials).
     pub fn trial(&self, name: &str, enforced: bool) -> bool {
         let imp = self.imp();
-        let mut i = 0;
-        while let Some(row) = imp.gpo_list.row_at_index(i) {
-            if self.gpo_of(&row).is_some_and(|g| g.name == name) {
-                imp.gpo_list.select_row(Some(&row));
-                imp.enforced_switch.set_active(enforced);
-                self.proceed();
-                return true;
-            }
-            i += 1;
-        }
-        false
+        let index = imp.choice.borrow().index_named(name);
+        let Some(row) = index
+            .and_then(|i| i32::try_from(i).ok())
+            .and_then(|i| imp.gpo_list.row_at_index(i))
+        else {
+            return false;
+        };
+        imp.gpo_list.select_row(Some(&row));
+        imp.enforced_switch.set_active(enforced);
+        self.proceed();
+        true
     }
 }
 
@@ -346,10 +350,11 @@ mod filtering_imp {
         pub source: OnceCell<Arc<dyn Source>>,
         pub chosen: OnceCell<FilteringChosen>,
         /// Adw.SwitchRow cannot be derived: the SID of each row is kept beside it.
-        pub present: RefCell<Vec<(adw::SwitchRow, Sid)>>,
-        pub added: RefCell<Vec<(gtk::ListBoxRow, Sid)>>,
+        /// Who is kept, removed and added, and what the search found (`gpo_dialog_views`).
+        pub draft: RefCell<FilteringDraft>,
+        /// The rows of the present accounts, in the order of the draft.
+        pub present: RefCell<Vec<adw::SwitchRow>>,
         pub search: RefCell<Option<Rc<Feed>>>,
-        pub received: RefCell<Vec<(ElementView, Option<Sid>)>>,
     }
 
     impl std::fmt::Debug for FilteringDialog {
@@ -417,32 +422,33 @@ impl FilteringDialog {
         imp.title.set_subtitle(gpo_name);
         let _ = imp.source.set(source);
         let _ = imp.chosen.set(chosen);
-        for (sid, name) in &present {
+        let draft = FilteringDraft::new(present);
+        for (index, principal) in draft.present().iter().enumerate() {
             let row = adw::SwitchRow::builder()
-                .title(glib::markup_escape_text(name).as_str())
+                .title(glib::markup_escape_text(&principal.name).as_str())
                 .active(true)
                 .build();
-            row.set_subtitle(&tr("Keep (uncheck to remove)"));
+            row.set_subtitle(&FilteringDraft::present_subtitle(true));
             let weak = dialog.downgrade();
             row.connect_active_notify(move |row| {
-                row.set_subtitle(&if row.is_active() {
-                    tr("Keep (uncheck to remove)")
-                } else {
-                    tr("Will be removed")
-                });
+                row.set_subtitle(&FilteringDraft::present_subtitle(row.is_active()));
                 if let Some(dialog) = weak.upgrade() {
+                    dialog
+                        .imp()
+                        .draft
+                        .borrow_mut()
+                        .set_kept(index, row.is_active());
                     dialog.update();
                 }
             });
             imp.current_list.append(&row);
-            imp.present.borrow_mut().push((row, *sid));
+            imp.present.borrow_mut().push(row);
         }
-        if present.is_empty() {
-            imp.current_list.append(&property_row(
-                &tr("Nobody"),
-                &tr("No account receives this GPO."),
-            ));
+        if draft.present().is_empty() {
+            let (title, value) = FilteringDraft::nobody_row();
+            imp.current_list.append(&property_row(&title, &value));
         }
+        *imp.draft.borrow_mut() = draft;
         let weak = dialog.downgrade();
         imp.candidates_list.connect_row_activated(move |_, row| {
             if let Some(dialog) = weak.upgrade() {
@@ -454,10 +460,9 @@ impl FilteringDialog {
 
     fn update(&self) {
         let imp = self.imp();
-        let removed = imp.present.borrow().iter().any(|(r, _)| !r.is_active());
-        let added = !imp.added.borrow().is_empty();
-        imp.continue_button.set_sensitive(removed || added);
-        imp.additions_group.set_visible(added);
+        let draft = imp.draft.borrow();
+        imp.continue_button.set_sensitive(draft.can_continue());
+        imp.additions_group.set_visible(draft.has_additions());
     }
 
     fn stop(&self) {
@@ -471,7 +476,7 @@ impl FilteringDialog {
         self.stop();
         let imp = self.imp();
         empty(&imp.candidates_list);
-        imp.received.borrow_mut().clear();
+        imp.draft.borrow_mut().search_started();
         imp.candidates_list.set_visible(false);
         let Some(filter) = sv::delegates_filter(&imp.principal_entry.text()) else {
             imp.candidates_count.set_label("");
@@ -490,14 +495,17 @@ impl FilteringDialog {
                 let imp = dialog.imp();
                 for item in &items {
                     let view = shv::element_from_item(item);
-                    if imp.received.borrow().len() < MAX_RESULTS {
+                    let shown = imp
+                        .draft
+                        .borrow_mut()
+                        .receive(view.clone(), object_sid(item));
+                    if shown {
                         imp.candidates_list
                             .append(&candidate_row(&view, &tr("Add to the filtering")));
                     }
-                    imp.received.borrow_mut().push((view, object_sid(item)));
                 }
                 imp.candidates_list
-                    .set_visible(!imp.received.borrow().is_empty());
+                    .set_visible(imp.draft.borrow().received() > 0);
                 dialog.count(false);
             },
             move |error| {
@@ -518,20 +526,15 @@ impl FilteringDialog {
     }
 
     fn count(&self, finished: bool) {
-        self.imp()
-            .candidates_count
-            .set_label(&count_text(self.imp().received.borrow().len(), finished));
+        let imp = self.imp();
+        let text = imp.draft.borrow().count_text(finished);
+        imp.candidates_count.set_label(&text);
     }
 
     fn chosen(&self, row: &gtk::ListBoxRow) {
         let imp = self.imp();
         let dn = row.widget_name().to_string();
-        let found = imp
-            .received
-            .borrow()
-            .iter()
-            .find(|(v, _)| v.dn == dn)
-            .cloned();
+        let found = imp.draft.borrow().found(&dn);
         let Some((view, sid)) = found else { return };
         if let Some(sid) = sid {
             self.add(sid, &view.title);
@@ -570,12 +573,17 @@ impl FilteringDialog {
 
     fn add(&self, sid: Sid, name: &str) {
         let imp = self.imp();
-        if let Some((row, _)) = imp.present.borrow().iter().find(|(_, s)| *s == sid) {
-            row.set_active(true);
-            return;
-        }
-        if imp.added.borrow().iter().any(|(_, s)| *s == sid) {
-            return;
+        let added = imp.draft.borrow_mut().add(sid, name);
+        match added {
+            Added::Restored(index) => {
+                let row = imp.present.borrow().get(index).cloned();
+                if let Some(row) = row {
+                    row.set_active(true);
+                }
+                return;
+            }
+            Added::Already => return,
+            Added::New => {}
         }
         let row = adw::ActionRow::builder()
             .title(glib::markup_escape_text(name).as_str())
@@ -586,10 +594,9 @@ impl FilteringDialog {
             .tooltip_text(tr("Do not add"))
             .build();
         button.add_css_class("flat");
-        button.update_property(&[gtk::accessible::Property::Label(&fill(
-            &tr("Do not add {n}"),
-            &[("n", name)],
-        ))]);
+        button.update_property(&[gtk::accessible::Property::Label(
+            &FilteringDraft::remove_added_label(name),
+        )]);
         row.add_suffix(&button);
         let list_row: gtk::ListBoxRow = row.clone().upcast();
         let weak = self.downgrade();
@@ -598,12 +605,11 @@ impl FilteringDialog {
             if let Some(dialog) = weak.upgrade() {
                 let imp = dialog.imp();
                 imp.additions_list.remove(&target);
-                imp.added.borrow_mut().retain(|(r, _)| r != &target);
+                imp.draft.borrow_mut().remove_added(sid);
                 dialog.update();
             }
         });
         imp.additions_list.append(&row);
-        imp.added.borrow_mut().push((list_row, sid));
         imp.principal_entry.set_text("");
         self.update();
         imp.continue_button.grab_focus();
@@ -611,17 +617,10 @@ impl FilteringDialog {
 
     fn proceed(&self) {
         let imp = self.imp();
-        let add: Vec<Sid> = imp.added.borrow().iter().map(|(_, s)| *s).collect();
-        let remove: Vec<Sid> = imp
-            .present
-            .borrow()
-            .iter()
-            .filter(|(r, _)| !r.is_active())
-            .map(|(_, s)| *s)
-            .collect();
-        if add.is_empty() && remove.is_empty() {
+        let result = imp.draft.borrow().result();
+        let Some((add, remove)) = result else {
             return;
-        }
+        };
         self.close();
         if let Some(chosen) = imp.chosen.get() {
             chosen(add, remove);
@@ -634,29 +633,13 @@ impl FilteringDialog {
         if let Some((sid, name)) = add {
             self.add(sid, name);
         }
-        for (row, _) in self.imp().present.borrow().iter() {
+        let rows = self.imp().present.borrow().clone();
+        for row in rows {
             if remove.contains(&row.title().as_str()) {
                 row.set_active(false);
             }
         }
         self.proceed();
-    }
-}
-
-/// The count of the results of a search (`_compter`).
-pub fn count_text(n: usize, finished: bool) -> String {
-    if finished && n == 0 {
-        tr("No group or account found.")
-    } else if n > MAX_RESULTS {
-        fill(
-            &tr("First {montres} results out of {n}: refine the search."),
-            &[("montres", &MAX_RESULTS.to_string()), ("n", &n.to_string())],
-        )
-    } else {
-        fill(
-            &tr_n("{n} result", "{n} results", n as u64),
-            &[("n", &n.to_string())],
-        )
     }
 }
 
@@ -682,18 +665,8 @@ fn choose_folder(parent: &impl IsA<gtk::Widget>, entry: &adw::EntryRow) {
     });
 }
 
-fn expand_user(text: &str) -> PathBuf {
-    match text.strip_prefix('~') {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
-            let home = std::env::var_os("HOME").unwrap_or_default();
-            PathBuf::from(home).join(rest.trim_start_matches('/'))
-        }
-        _ => PathBuf::from(text),
-    }
-}
-
 /// How the backup is made: blocking, on a thread apart.
-pub type BackUp = Box<dyn FnOnce(PathBuf) -> Result<PathBuf, GpoError> + Send>;
+pub type BackUp = crate::gpo_write_views::BackUp;
 
 mod backup_imp {
     use super::*;
@@ -768,8 +741,7 @@ impl BackupDialog {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
         imp.title.set_subtitle(gpo_name);
-        imp.folder_entry
-            .set_text(&gpo_backup::default_folder().to_string_lossy());
+        imp.folder_entry.set_text(&dv::default_folder_text());
         *imp.back_up.borrow_mut() = Some(back_up);
         dialog
     }
@@ -785,10 +757,9 @@ impl BackupDialog {
 
     fn save(&self) {
         let imp = self.imp();
-        let text = imp.folder_entry.text().trim().to_owned();
-        if text.is_empty() {
+        let Some(folder) = dv::backup_folder(&imp.folder_entry.text()) else {
             return;
-        }
+        };
         let Some(back_up) = imp.back_up.take() else {
             return;
         };
@@ -796,7 +767,6 @@ impl BackupDialog {
         imp.cancel_button.set_sensitive(false);
         imp.button_stack.set_visible_child_name("attente");
         self.set_can_close(false);
-        let folder = expand_user(&text);
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
             let done = gio::spawn_blocking(move || back_up(folder)).await;
@@ -814,26 +784,15 @@ impl BackupDialog {
             .clone()
             .unwrap_or_else(|| self.clone().upcast());
         self.close();
-        match result {
-            Some(Ok(path)) => writes::announce(
-                &host,
-                &fill(
-                    &tr("GPO backed up: {nom}"),
-                    &[(
-                        "nom",
-                        &path
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default(),
-                    )],
-                ),
-                None,
-            ),
-            Some(Err(error)) => {
-                let (message, detail) = crate::gpo::gpo_error_message(&error, &imp.domain.borrow());
-                writes::show_error(&host, &tr("Backup failed"), &message, &detail);
-            }
-            None => {}
+        // A backup that panicked says nothing.
+        let Some(result) = result else { return };
+        match dv::backup_report(&result, &imp.domain.borrow()) {
+            BackupReport::Done(text) => writes::announce(&host, &text, None),
+            BackupReport::Failed {
+                title,
+                message,
+                detail,
+            } => writes::show_error(&host, &title, &message, &detail),
         }
     }
 
@@ -873,8 +832,8 @@ mod restore_imp {
         pub name_entry: TemplateChild<adw::EntryRow>,
         #[template_child]
         pub continue_button: TemplateChild<gtk::Button>,
-        pub archives: RefCell<Vec<PathBuf>>,
-        pub backup: RefCell<Option<Backup>>,
+        /// The archives of the folder read and the one chosen (`gpo_dialog_views`).
+        pub choice: RefCell<RestoreChoice>,
         pub chosen: OnceCell<RestoreChosen>,
     }
 
@@ -942,8 +901,7 @@ impl RestoreDialog {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
         let _ = imp.chosen.set(chosen);
-        imp.folder_entry
-            .set_text(&gpo_backup::default_folder().to_string_lossy());
+        imp.folder_entry.set_text(&dv::default_folder_text());
         dialog.read_again();
         dialog
     }
@@ -952,72 +910,59 @@ impl RestoreDialog {
     fn read_again(&self) {
         let imp = self.imp();
         empty(&imp.archives_list);
-        self.show_backup(None);
-        let folder = expand_user(imp.folder_entry.text().trim());
-        let archives = gpo_backup::list_archives(&folder);
-        for (index, path) in archives.iter().enumerate() {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let (title, subtitle) = gv::archive_title(&name);
+        // The archive chosen is dropped with the list, before the dialog is shown without one.
+        let rows = imp
+            .choice
+            .borrow_mut()
+            .read_folder(&imp.folder_entry.text());
+        self.show_backup(&ArchiveChosen::None);
+        for (index, (title, subtitle)) in rows.iter().enumerate() {
             let row = adw::ActionRow::builder()
-                .title(glib::markup_escape_text(&title).as_str())
-                .subtitle(glib::markup_escape_text(&subtitle).as_str())
+                .title(glib::markup_escape_text(title).as_str())
+                .subtitle(glib::markup_escape_text(subtitle).as_str())
                 .activatable(true)
                 .build();
             row.add_prefix(&gtk::Image::from_icon_name("package-x-generic-symbolic"));
             row.set_widget_name(&index.to_string());
             imp.archives_list.append(&row);
         }
-        imp.archives_list.set_visible(!archives.is_empty());
-        let n = u64::try_from(archives.len()).unwrap_or(0);
-        imp.archives_state.set_label(&if archives.is_empty() {
-            tr("No backup in this folder.")
-        } else {
-            fill(
-                &tr_n("{n} backup", "{n} backups", n),
-                &[("n", &n.to_string())],
-            )
-        });
-        *imp.archives.borrow_mut() = archives;
+        imp.archives_list.set_visible(!rows.is_empty());
+        let state = imp.choice.borrow().state_text();
+        imp.archives_state.set_label(&state);
     }
 
     /// `archive_selected`.
     fn archive_chosen(&self) {
         let imp = self.imp();
-        let path = imp
+        let index = imp
             .archives_list
             .selected_row()
-            .and_then(|r| r.widget_name().parse::<usize>().ok())
-            .and_then(|i| imp.archives.borrow().get(i).cloned());
-        let Some(path) = path else {
-            self.show_backup(None);
-            return;
-        };
-        match gpo_backup::read_archive(&path) {
-            Ok(backup) => self.show_backup(Some(backup)),
-            Err(error) => {
-                self.show_backup(None);
-                let (message, detail) = crate::gpo::backup_error_message(&error);
-                writes::show_error(self, &tr("Unreadable backup"), &message, &detail);
-            }
+            .and_then(|r| r.widget_name().parse::<usize>().ok());
+        let chosen = imp.choice.borrow_mut().choose(index);
+        self.show_backup(&chosen);
+        if let ArchiveChosen::Unreadable {
+            title,
+            message,
+            detail,
+        } = &chosen
+        {
+            writes::show_error(self, title, message, detail);
         }
     }
 
-    fn show_backup(&self, backup: Option<Backup>) {
+    fn show_backup(&self, chosen: &ArchiveChosen) {
         let imp = self.imp();
         empty(&imp.summary_list);
-        imp.summary_group.set_visible(backup.is_some());
-        imp.mode_group.set_visible(backup.is_some());
-        if let Some(backup) = &backup {
-            for line in gv::archive_summary(backup) {
+        let read = matches!(chosen, ArchiveChosen::Read { .. });
+        imp.summary_group.set_visible(read);
+        imp.mode_group.set_visible(read);
+        if let ArchiveChosen::Read { summary, copy_name } = chosen {
+            for line in summary {
                 imp.summary_list
                     .append(&property_row(&line.title, &line.value));
             }
-            imp.name_entry.set_text(&gv::copy_name(&backup.name));
+            imp.name_entry.set_text(copy_name);
         }
-        *imp.backup.borrow_mut() = backup;
         self.mode_changed();
     }
 
@@ -1026,18 +971,19 @@ impl RestoreDialog {
         let imp = self.imp();
         let copy = imp.copy_choice.is_active();
         imp.name_entry.set_visible(copy);
-        let ready =
-            imp.backup.borrow().is_some() && (!copy || !imp.name_entry.text().trim().is_empty());
+        let ready = imp.choice.borrow().ready(copy, &imp.name_entry.text());
         imp.continue_button.set_sensitive(ready);
     }
 
     fn proceed(&self) {
         let imp = self.imp();
-        let Some(backup) = imp.backup.borrow().clone() else {
+        let result = imp
+            .choice
+            .borrow()
+            .result(imp.copy_choice.is_active(), &imp.name_entry.text());
+        let Some((backup, copy, name)) = result else {
             return;
         };
-        let copy = imp.copy_choice.is_active();
-        let name = imp.name_entry.text().trim().to_owned();
         self.close();
         if let Some(chosen) = imp.chosen.get() {
             chosen(backup, copy, name);
@@ -1050,10 +996,7 @@ impl RestoreDialog {
         let imp = self.imp();
         imp.folder_entry.set_text(folder);
         self.read_again();
-        let index = imp.archives.borrow().iter().position(|p| {
-            p.file_name()
-                .is_some_and(|n| n.to_string_lossy().contains(guid))
-        });
+        let index = imp.choice.borrow().index_containing(guid);
         let Some(row) = index.and_then(|i| imp.archives_list.row_at_index(i32::try_from(i).ok()?))
         else {
             return false;

@@ -4,37 +4,59 @@
 //! Local copy of a domain (JC, `annuaire.core.stockage`): where it lives and how it is
 //! erased (R4.2). The SQLite store itself comes with R4.4.
 
+use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 /// Name of the application's directory under each XDG base (cache, state, data).
+#[cfg(not(target_os = "macos"))]
 pub const APP_DIR: &str = "calinda";
+/// Name of the application's directory under each base: `~/Library/Caches/Calinda` and
+/// `~/Library/Application Support/Calinda` by default.
+#[cfg(target_os = "macos")]
+pub const APP_DIR: &str = "Calinda";
 
-/// `$VAR`, or `$HOME/<default>` when it is unset or empty (XDG Base Directory).
-fn xdg_home(var: &str, default: &str) -> PathBuf {
-    std::env::var_os(var)
+/// Defaults of the three bases under the home directory. macOS has no XDG tradition: the
+/// cache goes to `~/Library/Caches`, state and data both to `~/Library/Application Support`
+/// (their files have different names). The XDG variables still win when they are set.
+#[cfg(not(target_os = "macos"))]
+const DEFAULTS: [&str; 3] = [".cache", ".local/state", ".local/share"];
+#[cfg(target_os = "macos")]
+const DEFAULTS: [&str; 3] = [
+    "Library/Caches",
+    "Library/Application Support",
+    "Library/Application Support",
+];
+
+/// `value`, or `home/<default>` when it is unset or empty (XDG Base Directory).
+fn base(value: Option<OsString>, home: Option<OsString>, default: &str) -> PathBuf {
+    value
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map_or_else(PathBuf::new, PathBuf::from)
-                .join(default)
-        })
+        .unwrap_or_else(|| home.map_or_else(PathBuf::new, PathBuf::from).join(default))
 }
 
-/// `$XDG_CACHE_HOME`, or `~/.cache`. Under Flatpak, it already belongs to the application.
+fn xdg_home(var: &str, default: &str) -> PathBuf {
+    base(std::env::var_os(var), std::env::var_os("HOME"), default)
+}
+
+/// `$XDG_CACHE_HOME`, or `~/.cache` (macOS: `~/Library/Caches`). Under Flatpak, it already
+/// belongs to the application.
 pub fn cache_home() -> PathBuf {
-    xdg_home("XDG_CACHE_HOME", ".cache")
+    let [cache, _, _] = DEFAULTS;
+    xdg_home("XDG_CACHE_HOME", cache)
 }
 
-/// `$XDG_STATE_HOME`, or `~/.local/state`.
+/// `$XDG_STATE_HOME`, or `~/.local/state` (macOS: `~/Library/Application Support`).
 pub fn state_home() -> PathBuf {
-    xdg_home("XDG_STATE_HOME", ".local/state")
+    let [_, state, _] = DEFAULTS;
+    xdg_home("XDG_STATE_HOME", state)
 }
 
-/// `$XDG_DATA_HOME`, or `~/.local/share`.
+/// `$XDG_DATA_HOME`, or `~/.local/share` (macOS: `~/Library/Application Support`).
 pub fn data_home() -> PathBuf {
-    xdg_home("XDG_DATA_HOME", ".local/share")
+    let [_, _, data] = DEFAULTS;
+    xdg_home("XDG_DATA_HOME", data)
 }
 
 /// `$XDG_CACHE_HOME/calinda` (`~/.cache/calinda` by default).
@@ -78,6 +100,30 @@ pub fn erase(path: &Path) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bases() {
+        let home = || Some(OsString::from("/home/u"));
+        let [cache, state, _] = DEFAULTS;
+        assert_eq!(
+            base(Some("/x/cache".into()), home(), cache),
+            PathBuf::from("/x/cache")
+        );
+        // Unset or empty: under the home directory, where the platform expects it.
+        let [in_cache, in_state] = if cfg!(target_os = "macos") {
+            [
+                "/home/u/Library/Caches",
+                "/home/u/Library/Application Support",
+            ]
+        } else {
+            ["/home/u/.cache", "/home/u/.local/state"]
+        };
+        assert_eq!(base(None, home(), cache), PathBuf::from(in_cache));
+        assert_eq!(
+            base(Some(OsString::new()), home(), state),
+            PathBuf::from(in_state)
+        );
+    }
 
     #[test]
     fn erase_a_copy() {

@@ -1,0 +1,41 @@
+# Actions sur les comptes par leurs dialogues (J2.6, J9.2), éditeur d'attributs (J4.4), onglet
+# « Sécurité » et assistant de délégation (J4.2, J4.3), avec
+#     CALINDA_ESSAI_MDP=… CALINDA_ESSAI_MDP2=… audit_ecrans.sh SORTIE tests/interface/essais-comptes.txt
+# sur LAB.TEST, dans l'ordre, un scénario à la fois si mutter s'arrête entre deux. Les deux mots de
+# passe (celui de la création, puis celui de la réinitialisation) sont lus dans l'environnement
+# par l'étape `remplir` (`$VAR`) : ils ne figurent ni ici ni dans les journaux. Tout est écrit
+# sous OU=Essais-Comptes-UI,OU=Labo, créée au scénario 1 et supprimée au dernier ; l'annuaire
+# se vérifie entre deux par ldapsearch (cn, sAMAccountName, userPrincipalName, groupType,
+# userAccountControl, pwdLastSet, nTSecurityDescriptor). Étapes : en-tête de
+# `accounts_trial` (rust/annuaire-app/src/trial.rs), arguments séparés par §.
+# Avant 20f5657 (1.5.0 comprise), le scénario 2 arrête l'application : la saisie du prénom dans
+# « Nouvel utilisateur » ou « Nouveau contact » empruntait deux fois le même RefCell.
+# 1. L'OU des essais, non protégée.
+comptes-ou-parent|env:ANNUAIRE_ESSAI_COMPTES=domaine§lab.test;;noeud§Labo;;action§nouvelle-ou;;remplir§OU§name_entry=Essais-Comptes-UI§description_entry=Essais des comptes par l'interface§protect_switch=0;;continuer§OU;;appliquer|wait:30
+# 2. Créations : groupe (nom manquant refusé, puis universel de distribution), utilisateur
+# (confirmation fausse refusée ; nom complet, ouverture de session et UPN proposés), ordinateur
+# (nom NetBIOS proposé), contact (nom complet et nom affiché proposés), OU protégée (deux aperçus).
+comptes-creations|env:ANNUAIRE_ESSAI_COMPTES=domaine§lab.test;;noeud§Labo/Essais-Comptes-UI;;action§nouveau-groupe;;continuer§Groupe;;bandeau§Groupe;;remplir§Groupe§name_entry=cu-groupe§description_entry=Groupe des essais§scope_combo=2§security_switch=0;;continuer§Groupe;;appliquer;;action§nouvel-utilisateur;;remplir§Utilisateur§given_name_entry=Cu§name_entry=Utilisateur§password_entry=$CALINDA_ESSAI_MDP§confirmation_entry=autre;;continuer§Utilisateur;;bandeau§Utilisateur;;remplir§Utilisateur§confirmation_entry=$CALINDA_ESSAI_MDP;;continuer§Utilisateur;;appliquer;;action§nouvel-ordinateur;;remplir§Ordinateur§name_entry=CU-PC1§description_entry=Poste des essais;;continuer§Ordinateur;;appliquer;;action§nouveau-contact;;remplir§Contact§given_name_entry=Cu§name_entry=Contact§mail_entry=cu.contact@example.org§telephone_entry=+33 1 23 45 67 89;;continuer§Contact;;appliquer;;action§nouvelle-ou;;remplir§OU§name_entry=cu-ou§description_entry=OU des essais;;continuer§OU;;appliquer;;appliquer|wait:90
+# 3. Mot de passe réinitialisé, sans changement imposé à la prochaine ouverture de session.
+comptes-mot-de-passe|env:ANNUAIRE_ESSAI_COMPTES=domaine§lab.test;;noeud§Labo/Essais-Comptes-UI;;choisir§CN=Cu Utilisateur,OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test;;action§mot-de-passe;;remplir§MotDePasse§password_entry=$CALINDA_ESSAI_MDP2§confirmation_entry=$CALINDA_ESSAI_MDP2§change_switch=0;;continuer§MotDePasse;;appliquer|wait:40
+# 4. Renommage : nom (le nom affiché suit) et nom d'ouverture de session.
+comptes-renommer|env:ANNUAIRE_ESSAI_COMPTES=domaine§lab.test;;noeud§Labo/Essais-Comptes-UI;;choisir§CN=Cu Utilisateur,OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test;;action§renommer;;remplir§Renommer§name_entry=Cu Renommé§identifier_switch=1§identifier_entry=cu.renomme;;continuer§Renommer;;appliquer|wait:40
+# 5. Déplacement du groupe dans l'OU protégée.
+comptes-deplacer|env:ANNUAIRE_ESSAI_COMPTES=domaine§lab.test;;noeud§Labo/Essais-Comptes-UI;;choisir§CN=cu-groupe,OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test;;action§deplacer;;remplir§Deplacer§search_entry=cu-ou;;ligne§Deplacer§OU=cu-ou,OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test;;continuer§Deplacer;;appliquer|wait:40
+# 6. Suppression du contact, confirmée par son nom.
+comptes-supprimer|env:ANNUAIRE_ESSAI_COMPTES=domaine§lab.test;;noeud§Labo/Essais-Comptes-UI;;choisir§CN=Cu Contact,OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test;;action§supprimer;;suppression§Cu Contact;;appliquer|wait:40
+# 7. Éditeur d'attributs : une valeur simple (bureau) et une valeur ajoutée à un attribut
+# multivalué (autres numéros), appliquées ensemble.
+comptes-attributs|env:ANNUAIRE_ESSAI_FICHE=CN=Cu Renommé,OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test|env:ANNUAIRE_ESSAI_ONGLET=attributs|env:ANNUAIRE_ESSAI_SAISIES=attr:physicalDeliveryOfficeName=Bureau 12;;attr:otherTelephone=+33 1 11 11 11 11|env:ANNUAIRE_ESSAI_APPLIQUER=2|dom|wait:25
+# 8. Onglet « Sécurité » de l'OU protégée : une entrée saisie en SDDL ajoutée (§ pour ;).
+comptes-securite-ajout|env:ANNUAIRE_ESSAI_FICHE=OU=cu-ou,OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test|env:ANNUAIRE_ESSAI_ONGLET=securite|env:ANNUAIRE_ESSAI_SAISIES=ace=(A§§CC§§§AU)|env:ANNUAIRE_ESSAI_APPLIQUER=2|dom|wait:25
+# 9. La même entrée retirée par son bouton dans « Entrées et SDDL ».
+comptes-securite-retrait|env:ANNUAIRE_ESSAI_FICHE=OU=cu-ou,OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test|env:ANNUAIRE_ESSAI_ONGLET=securite|env:ANNUAIRE_ESSAI_SAISIES=retirer=(A§§CC§§§AU)|env:ANNUAIRE_ESSAI_APPLIQUER=2|dom|wait:25
+# 10. Assistant de délégation : « Réinitialiser les mots de passe » à cu-groupe sur l'OU (§ pour |).
+comptes-delegation|env:ANNUAIRE_ESSAI_FICHE=OU=cu-ou,OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test|env:ANNUAIRE_ESSAI_ONGLET=securite|env:ANNUAIRE_ESSAI_SAISIES=deleguer=cu-groupe§reinitialiser-mots-de-passe|env:ANNUAIRE_ESSAI_APPLIQUER=2|dom|wait:30
+# 11. L'onglet relu après la délégation (relevé AT-SPI : la délégation listée).
+comptes-securite-relue|env:ANNUAIRE_ESSAI_FICHE=OU=cu-ou,OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test|env:ANNUAIRE_ESSAI_ONGLET=securite|dom|wait:12
+# 12. Nettoyage : l'OU protégée déprotégée (le refus posé sur son parent reste, comme dans ADUC),
+# l'OU des essais refusée tant qu'elle contient des objets, son contenu supprimé (le groupe, puis
+# trois objets confirmés par leur nombre), enfin l'OU elle-même.
+comptes-nettoyage|env:ANNUAIRE_ESSAI_COMPTES=domaine§lab.test;;noeud§Labo/Essais-Comptes-UI;;choisir§OU=cu-ou,OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test;;action§deproteger;;appliquer;;noeud§Labo;;choisir§OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test;;action§supprimer;;suppression§Essais-Comptes-UI;;appliquer;;noeud§Labo/Essais-Comptes-UI/cu-ou;;choisir§CN=cu-groupe,OU=cu-ou,OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test;;action§supprimer;;suppression§cu-groupe;;appliquer;;noeud§Labo/Essais-Comptes-UI;;choisir§CN=Cu Renommé,OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test§CN=CU-PC1,OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test§OU=cu-ou,OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test;;action§supprimer;;suppression§3;;appliquer;;noeud§Labo;;choisir§OU=Essais-Comptes-UI,OU=Labo,DC=lab,DC=test;;action§supprimer;;suppression§Essais-Comptes-UI;;appliquer|wait:120

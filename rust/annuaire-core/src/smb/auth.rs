@@ -4,10 +4,9 @@
 //! Kerberos authentication of an SMB session, on the user's credential cache (GSSAPI, MIT).
 
 use libgssapi::context::{ClientCtx, CtxFlags, SecurityContext};
-use libgssapi::credential::{Cred, CredUsage};
 use libgssapi::error::{Error as GssError, MajorFlags};
 use libgssapi::name::Name;
-use libgssapi::oid::{GSS_INQ_SSPI_SESSION_KEY, GSS_MECH_KRB5, GSS_NT_KRB5_PRINCIPAL, OidSet};
+use libgssapi::oid::{GSS_INQ_SSPI_SESSION_KEY, GSS_MECH_KRB5, GSS_NT_KRB5_PRINCIPAL};
 
 use super::spnego;
 
@@ -75,10 +74,7 @@ impl Kerberos {
     /// For the CIFS service of `server` in `realm`: `cifs/<server>@<REALM>`, a Kerberos
     /// name, not a host-based service, so that no DNS canonicalization applies.
     pub fn new(server: &str, realm: &str) -> Result<Self, AuthError> {
-        let mut mechs = OidSet::new().map_err(|e| sort(&e))?;
-        mechs.add(&GSS_MECH_KRB5).map_err(|e| sort(&e))?;
-        let cred =
-            Cred::acquire(None, None, CredUsage::Initiate, Some(&mechs)).map_err(|e| sort(&e))?;
+        let cred = crate::kerberos::credential(&realm.to_uppercase()).map_err(|e| sort(&e))?;
         let target = format!("cifs/{}@{}", server.to_lowercase(), realm.to_uppercase());
         let name =
             Name::new(target.as_bytes(), Some(&GSS_NT_KRB5_PRINCIPAL)).map_err(|e| sort(&e))?;
@@ -101,10 +97,7 @@ const GSS_C_DCE_STYLE: u32 = 0x1000;
 /// DCE/RPC connection (J9.6). Mutual authentication, integrity, confidentiality; the ticket
 /// comes from the credential cache like the SMB one.
 pub fn rpc_context(service: &str, server: &str, realm: &str) -> Result<ClientCtx, AuthError> {
-    let mut mechs = OidSet::new().map_err(|e| sort(&e))?;
-    mechs.add(&GSS_MECH_KRB5).map_err(|e| sort(&e))?;
-    let cred =
-        Cred::acquire(None, None, CredUsage::Initiate, Some(&mechs)).map_err(|e| sort(&e))?;
+    let cred = crate::kerberos::credential(&realm.to_uppercase()).map_err(|e| sort(&e))?;
     let target = format!(
         "{}/{}@{}",
         service,

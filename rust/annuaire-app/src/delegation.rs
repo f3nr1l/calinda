@@ -4,37 +4,32 @@
 //! Writes of the « Security » tab (J4.3, `annuaire.ui.delegation` and `AnnuaireDialogueAce`
 //! of `annuaire.ui.securite`): the delegation wizard (to whom, which tasks, preview in clear
 //! and in SDDL) and an entry typed in SDDL. Structures in `dialogue-delegation.blp` and
-//! `dialogue-ace.blp`, texts in `security_views`. « Continue » reads the descriptor of the
+//! `dialogue-ace.blp`, texts in `security_views`, state of the two dialogs and preparation of
+//! their writes in `annuaire_views::delegation_model`. « Continue » reads the descriptor of the
 //! object on the write connection (version included), builds the changeset
 //! (`actions::delegate`, `actions::add_aces`) and gives it to `writes::propose`: common
 //! preview, journal, undo by the original descriptor.
 
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use annuaire_codecs::Sid;
-use annuaire_core::actions::{self, ActionError, ReadObject};
+use annuaire_core::actions::{ActionError, ReadObject};
 use annuaire_core::cache::Source;
 use annuaire_core::changes::{Changeset, Report};
-use annuaire_core::connection::Failure;
-use annuaire_core::model::Object;
-use annuaire_core::security::{Nomenclature, SecurityReading, SidName, Template};
-use annuaire_core::source::{Item, name_from_dn};
+use annuaire_core::security::{Nomenclature, SecurityReading, Template};
+use annuaire_core::source::Item;
+use annuaire_views::delegation_model::{self as model, AceDraft, Addition, Wizard};
+/// Results shown in the wizard (`RESULTATS_MAX`), and the SID of a result.
+pub use annuaire_views::delegation_model::{MAX_RESULTS, object_sid};
 use gtk::{gio, glib};
 
-use crate::account_views::action_error;
-use crate::errors;
 use crate::feed::Feed;
-use crate::i18n::{fill, tr, tr_n};
+use crate::i18n::tr;
 use crate::security_views as sv;
 use crate::sheet_views as shv;
 use crate::writes::{self, Options};
-
-/// Results shown in the wizard (`RESULTATS_MAX`).
-pub const MAX_RESULTS: usize = 20;
 
 /// What follows a write (the tab reads again).
 pub type Written = Rc<dyn Fn()>;
@@ -55,12 +50,6 @@ fn no_hyphens(label: &gtk::Label) {
     if let Ok(attributes) = gtk::pango::AttrList::from_string("0 -1 insert-hyphens false") {
         label.set_attributes(Some(&attributes));
     }
-}
-
-/// Error of the preparation of a write: failure of the connection, or of the action.
-pub enum Prepared {
-    Failure(Failure),
-    Action(ActionError),
 }
 
 /// Reads the descriptor of `dn` on the write connection and builds the changeset with
@@ -84,24 +73,13 @@ pub fn prepare(
     );
     let weak = widget.upcast_ref::<gtk::Widget>().downgrade();
     glib::spawn_future_local(async move {
-        let built = gio::spawn_blocking(move || {
-            let objects = actions::read_descriptors(&connection, std::slice::from_ref(&asked))
-                .map_err(Prepared::Failure)?;
-            let object = objects
-                .first()
-                .ok_or_else(|| Prepared::Action(ActionError::UnreadableDescriptor(asked)))?;
-            build(object).map_err(Prepared::Action)
-        })
-        .await;
+        let built = gio::spawn_blocking(move || model::prepare(&connection, &asked, build)).await;
         let Some(widget) = weak.upgrade() else { return };
         match built {
             Ok(Ok(changeset)) => return done(Some(changeset)),
-            Ok(Err(Prepared::Failure(f))) => {
-                let problem = errors::failure_problem(&f, &domain);
-                writes::show_error(&widget, &title, &problem.message, &problem.detail);
-            }
-            Ok(Err(Prepared::Action(e))) => {
-                writes::show_error(&widget, &title, &action_error(&e), "");
+            Ok(Err(error)) => {
+                let (message, detail) = model::prepared_problem(&error, &domain);
+                writes::show_error(&widget, &title, &message, &detail);
             }
             Err(_) => {}
         }
@@ -118,10 +96,7 @@ pub fn propose(
 ) {
     writes::propose(
         widget,
-        Changeset {
-            operations: changeset.operations,
-            remarks,
-        },
+        model::with_remarks(changeset, remarks),
         Options {
             finished: Some(Box::new(move |report| {
                 if let Some(report) = report {
@@ -141,9 +116,9 @@ mod wizard_imp {
     use std::sync::Arc;
 
     use adw::subclass::prelude::*;
-    use annuaire_codecs::Sid;
     use annuaire_core::cache::Source;
-    use annuaire_core::security::{Nomenclature, SecurityReading, Template};
+    use annuaire_core::security::Template;
+    use annuaire_views::delegation_model::Wizard;
     use gtk::glib;
 
     use crate::feed::Feed;
@@ -171,16 +146,11 @@ mod wizard_imp {
         #[template_child]
         pub continue_button: TemplateChild<gtk::Button>,
         pub source: OnceCell<Arc<dyn Source>>,
-        pub reading: OnceCell<SecurityReading>,
-        pub nomenclature: OnceCell<Option<Arc<Nomenclature>>>,
+        /// The results, the delegate and its SID; set by `new`.
+        pub wizard: RefCell<Option<Wizard>>,
         pub written: RefCell<Option<super::Written>>,
         pub switches: RefCell<Vec<(Template, adw::SwitchRow)>>,
-        /// The delegate: DN and name.
-        pub delegate: RefCell<Option<(String, String)>>,
-        pub sid: RefCell<Option<Sid>>,
         pub search: RefCell<Option<Rc<Feed>>>,
-        /// Results received, with the SID their object carries.
-        pub received: RefCell<Vec<(crate::sheet_views::ElementView, Option<Sid>)>>,
     }
 
     impl std::fmt::Debug for DelegationDialog {
@@ -257,16 +227,6 @@ fn find_switch(root: &gtk::Widget, name: &str) -> Option<adw::SwitchRow> {
     None
 }
 
-pub fn object_sid(item: &Item) -> Option<Sid> {
-    match item {
-        Item::Object(object) => match &**object {
-            Object::Group { sid, .. } => *sid,
-            other => other.account().and_then(|a| a.sid),
-        },
-        Item::Unreadable { .. } => None,
-    }
-}
-
 impl DelegationDialog {
     pub fn new(
         source: Arc<dyn Source>,
@@ -276,10 +236,10 @@ impl DelegationDialog {
     ) -> Self {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
-        imp.title.set_subtitle(&name_from_dn(&reading.dn));
+        let wizard = Wizard::new(reading, nomenclature);
+        imp.title.set_subtitle(&wizard.subtitle());
         let _ = imp.source.set(source);
-        let _ = imp.reading.set(reading);
-        let _ = imp.nomenclature.set(nomenclature);
+        *imp.wizard.borrow_mut() = Some(wizard);
         *imp.written.borrow_mut() = Some(written);
         if let Some(root) = dialog.child() {
             for template in Template::ALL {
@@ -311,6 +271,16 @@ impl DelegationDialog {
         self.imp().source.get().expect("set by new").clone()
     }
 
+    /// Reads the wizard; it is there from `new` on.
+    fn with_wizard<T>(&self, read: impl FnOnce(&Wizard) -> T) -> T {
+        read(self.imp().wizard.borrow().as_ref().expect("set by new"))
+    }
+
+    /// Changes the wizard; the borrow ends before any widget is touched.
+    fn change_wizard<T>(&self, change: impl FnOnce(&mut Wizard) -> T) -> T {
+        change(self.imp().wizard.borrow_mut().as_mut().expect("set by new"))
+    }
+
     /// `search`.
     fn search(&self) {
         self.stop();
@@ -318,9 +288,9 @@ impl DelegationDialog {
         while let Some(row) = imp.candidates_list.row_at_index(0) {
             imp.candidates_list.remove(&row);
         }
-        imp.received.borrow_mut().clear();
         imp.candidates_list.set_visible(false);
-        let Some(filter) = sv::delegates_filter(&imp.delegate_entry.text()) else {
+        let text = imp.delegate_entry.text();
+        let Some(filter) = self.change_wizard(|w| w.start_search(&text)) else {
             imp.candidates_count.set_label("");
             return;
         };
@@ -335,17 +305,12 @@ impl DelegationDialog {
                     return;
                 };
                 let imp = dialog.imp();
-                for item in &items {
-                    let view = shv::element_from_item(item);
-                    let shown = imp.received.borrow().len() < MAX_RESULTS;
-                    if shown {
-                        imp.candidates_list
-                            .append(&candidate_row(&view, &tr("Delegate to this object")));
-                    }
-                    imp.received.borrow_mut().push((view, object_sid(item)));
+                for view in dialog.change_wizard(|w| w.receive(&items)) {
+                    imp.candidates_list
+                        .append(&candidate_row(&view, &tr("Delegate to this object")));
                 }
                 imp.candidates_list
-                    .set_visible(!imp.received.borrow().is_empty());
+                    .set_visible(dialog.with_wizard(Wizard::has_results));
                 dialog.count(false);
             },
             move |error| {
@@ -357,7 +322,7 @@ impl DelegationDialog {
                     Some(error) => dialog
                         .imp()
                         .candidates_count
-                        .set_label(&errors::search_problem(&error, &domain).message),
+                        .set_label(&Wizard::search_failed(&error, &domain)),
                     None => dialog.count(true),
                 }
             },
@@ -367,67 +332,42 @@ impl DelegationDialog {
 
     /// `_compter`.
     fn count(&self, finished: bool) {
-        let imp = self.imp();
-        let n = imp.received.borrow().len();
-        imp.candidates_count.set_label(&if finished && n == 0 {
-            tr("No group or account found.")
-        } else if n > MAX_RESULTS {
-            fill(
-                &tr("First {montres} results out of {n}: refine the search."),
-                &[("montres", &MAX_RESULTS.to_string()), ("n", &n.to_string())],
-            )
-        } else {
-            fill(
-                &tr_n("{n} result", "{n} results", n as u64),
-                &[("n", &n.to_string())],
-            )
-        });
+        self.imp()
+            .candidates_count
+            .set_label(&self.with_wizard(|w| w.count_text(finished)));
     }
 
     /// `_choisi`.
     fn chosen(&self, row: &gtk::ListBoxRow) {
         let imp = self.imp();
         let dn = row.widget_name().to_string();
-        let found = imp
-            .received
-            .borrow()
-            .iter()
-            .find(|(v, _)| v.dn == dn)
-            .cloned();
-        let Some((view, sid)) = found else { return };
+        let Some(chosen) = self.change_wizard(|w| w.choose(&dn)) else {
+            return;
+        };
         imp.delegate_row
-            .set_subtitle(&glib::markup_escape_text(&format!(
-                "{} · {}",
-                view.title, view.subtitle
-            )));
-        *imp.delegate.borrow_mut() = Some((view.dn.clone(), view.title.clone()));
-        *imp.sid.borrow_mut() = sid;
-        if sid.is_none() {
+            .set_subtitle(&glib::markup_escape_text(&chosen.label));
+        if let Some(dn) = chosen.sid_to_read {
             // The local copy may not carry the SID: it is read on the DC.
             let (source, weak) = (self.source(), self.downgrade());
             glib::spawn_future_local(async move {
-                let read =
-                    gio::spawn_blocking(move || source.record(&view.dn, &["objectSid"])).await;
+                let read = gio::spawn_blocking(move || model::read_sid(&source, &dn)).await;
                 let Some(dialog) = weak.upgrade() else { return };
                 let sid = match read {
-                    Ok(Ok(Some(record))) => record
-                        .values("objectSid")
-                        .first()
-                        .and_then(|v| Sid::decode(v).ok()),
+                    Ok(Ok(sid)) => sid,
                     Ok(Err(failure)) => {
                         let domain = dialog.source().profile().domain.clone();
-                        let problem = errors::failure_problem(&failure, &domain);
+                        let problem = crate::errors::failure_problem(&failure, &domain);
                         writes::show_error(
                             &dialog,
-                            &tr("Unreadable SID of the delegate"),
+                            &model::unreadable_sid_title(),
                             &problem.message,
                             &problem.detail,
                         );
                         None
                     }
-                    _ => None,
+                    Err(_) => None,
                 };
-                *dialog.imp().sid.borrow_mut() = sid;
+                dialog.change_wizard(|w| w.sid_read(sid));
                 dialog.update();
             });
         }
@@ -447,72 +387,45 @@ impl DelegationDialog {
             .collect()
     }
 
-    fn who(&self) -> String {
-        self.imp()
-            .delegate
-            .borrow()
-            .as_ref()
-            .map(|(dn, name)| {
-                if name.is_empty() {
-                    name_from_dn(dn)
-                } else {
-                    name.clone()
-                }
-            })
-            .unwrap_or_default()
-    }
-
     /// `_actualiser`.
     fn update(&self) {
         let imp = self.imp();
         let templates = self.templates();
-        let sid = *imp.sid.borrow();
-        let ready = sid.is_some() && !templates.is_empty();
-        imp.continue_button.set_sensitive(ready);
-        imp.preview_group.set_visible(ready);
-        let (Some(sid), true) = (sid, ready) else {
-            return;
-        };
-        let Some(reading) = imp.reading.get() else {
-            return;
-        };
-        let nomenclature = imp.nomenclature.get().cloned().flatten();
-        let (sddl, clear) = sv::delegation_preview(
-            &self.who(),
-            &sid,
-            &templates,
-            &reading.classes,
-            nomenclature.as_deref(),
-        );
-        imp.plain_preview.set_label(&clear.join("\n"));
-        imp.sddl_preview.set_label(&sddl.join("\n"));
+        let preview = self.with_wizard(|w| w.preview(&templates));
+        imp.continue_button.set_sensitive(preview.is_some());
+        imp.preview_group.set_visible(preview.is_some());
+        if let Some(preview) = preview {
+            imp.plain_preview.set_label(&preview.plain);
+            imp.sddl_preview.set_label(&preview.sddl);
+        }
     }
 
     /// `next`.
     fn proceed(&self) {
         let imp = self.imp();
-        let (Some(sid), templates) = (*imp.sid.borrow(), self.templates()) else {
+        let templates = self.templates();
+        let Some(plan) = self.with_wizard(|w| w.plan(&templates)) else {
             return;
         };
-        let Some(dn) = imp.reading.get().map(|r| r.dn.clone()) else {
-            return;
-        };
-        if templates.is_empty() || writes::context(self).is_none() {
+        if writes::context(self).is_none() {
             return;
         }
         imp.continue_button.set_sensitive(false);
-        let (weak, who, chosen) = (self.downgrade(), self.who(), templates.clone());
-        let target = dn.clone();
+        let weak = self.downgrade();
+        let (dn, title, remarks) = (
+            plan.dn.clone(),
+            plan.error_title.clone(),
+            plan.remarks.clone(),
+        );
         prepare(
             self,
             &dn,
-            tr("Delegation not possible"),
-            move |object| actions::delegate(object, &sid, &templates),
+            title,
+            move |object| plan.build(object),
             move |changeset| {
                 let Some(dialog) = weak.upgrade() else { return };
                 dialog.update();
                 let Some(changeset) = changeset else { return };
-                let remarks = sv::delegation_remarks(&who, &chosen, &target, false);
                 let after = dialog.downgrade();
                 propose(
                     &dialog,
@@ -551,7 +464,7 @@ impl DelegationDialog {
             if imp.search.borrow().is_some() {
                 return glib::ControlFlow::Continue;
             }
-            if imp.delegate.borrow().is_none() {
+            if !dialog.with_wizard(Wizard::has_delegate) {
                 if let Some(row) = imp.candidates_list.row_at_index(0) {
                     dialog.chosen(&row);
                 }
@@ -560,7 +473,7 @@ impl DelegationDialog {
                 }
                 return glib::ControlFlow::Continue;
             }
-            if imp.sid.borrow().is_none() {
+            if !dialog.with_wizard(Wizard::has_sid) {
                 return glib::ControlFlow::Continue;
             }
             eprintln!(
@@ -595,17 +508,13 @@ pub fn candidate_row(view: &shv::ElementView, tooltip: &str) -> gtk::ListBoxRow 
 // --- Entry typed in SDDL -----------------------------------------------------------------
 
 mod ace_imp {
-    use std::cell::{OnceCell, RefCell};
-    use std::collections::{HashMap, HashSet};
-    use std::sync::Arc;
+    use std::cell::RefCell;
 
     use adw::subclass::prelude::*;
-    use annuaire_codecs::Sid;
-    use annuaire_core::security::{Nomenclature, SecurityReading, SidName};
+    use annuaire_views::delegation_model::AceDraft;
     use gtk::glib;
 
     use crate::scope::TemplateScope;
-    use crate::security_views::AceInput;
 
     #[derive(Default, gtk::CompositeTemplate)]
     #[template(resource = "/io/github/f3nr1l/Calinda/ui/dialogue-ace.ui")]
@@ -624,13 +533,9 @@ mod ace_imp {
         pub preview_remarks: TemplateChild<gtk::Label>,
         #[template_child]
         pub continue_button: TemplateChild<gtk::Button>,
-        pub reading: OnceCell<SecurityReading>,
-        pub nomenclature: OnceCell<Option<Arc<Nomenclature>>>,
+        /// The entry read, the names known and the SIDs already looked for; set by `new`.
+        pub draft: RefCell<Option<AceDraft>>,
         pub written: RefCell<Option<super::Written>>,
-        pub input: RefCell<Option<AceInput>>,
-        pub names: RefCell<HashMap<Sid, SidName>>,
-        /// SIDs already looked for in the directory (once each).
-        pub asked: RefCell<HashSet<Sid>>,
     }
 
     impl std::fmt::Debug for AceDialog {
@@ -688,88 +593,63 @@ impl AceDialog {
     ) -> Self {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
+        let draft = AceDraft::new(reading, nomenclature);
         imp.title
-            .set_subtitle(&glib::markup_escape_text(&reading.dn));
-        *imp.names.borrow_mut() = reading.names.clone();
-        let _ = imp.reading.set(reading);
-        let _ = imp.nomenclature.set(nomenclature);
+            .set_subtitle(&glib::markup_escape_text(draft.subtitle()));
+        *imp.draft.borrow_mut() = Some(draft);
         *imp.written.borrow_mut() = Some(written);
         no_hyphens(&imp.sddl_preview);
         dialog.input_changed();
         dialog
     }
 
+    /// Changes the draft; the borrow ends before any widget is touched.
+    fn change_draft<T>(&self, change: impl FnOnce(&mut AceDraft) -> T) -> T {
+        change(self.imp().draft.borrow_mut().as_mut().expect("set by new"))
+    }
+
     /// `entry_changed`.
     fn input_changed(&self) {
         let imp = self.imp();
         let text = imp.entry.text();
-        imp.input.take();
-        imp.sddl_preview.set_label("");
-        imp.preview_remarks.set_visible(false);
-        if text.trim().is_empty() {
-            imp.entry.remove_css_class("error");
-            imp.plain_preview.set_label(&tr(
-                "Type an entry in parentheses, for example (A;;RP;;;AU).",
-            ));
+        let shown = self.change_draft(|d| d.input_changed(&text));
+        if shown.refused {
+            imp.entry.add_css_class("error");
         } else {
-            let Some(reading) = imp.reading.get() else {
-                return;
-            };
-            let nomenclature = imp.nomenclature.get().cloned().flatten();
-            let read = sv::ace_input(
-                &text,
-                nomenclature.as_deref(),
-                &reading.classes,
-                &imp.names.borrow(),
-            );
-            match read {
-                Err(problem) => {
-                    imp.entry.add_css_class("error");
-                    imp.plain_preview.set_label(&problem);
-                }
-                Ok(input) => {
-                    imp.entry.remove_css_class("error");
-                    imp.plain_preview.set_label(&input.text);
-                    imp.sddl_preview.set_label(&input.sddl);
-                    imp.preview_remarks.set_label(&input.remarks.join("\n"));
-                    imp.preview_remarks.set_visible(!input.remarks.is_empty());
-                    *imp.input.borrow_mut() = Some(input);
-                }
-            }
+            imp.entry.remove_css_class("error");
         }
-        let ace = imp.input.borrow().as_ref().map(|i| i.ace.clone());
-        imp.continue_button.set_sensitive(ace.is_some());
-        if let Some(ace) = ace {
-            self.name(&ace);
+        imp.plain_preview.set_label(&shown.plain);
+        imp.sddl_preview.set_label(&shown.sddl);
+        if shown.ready {
+            imp.preview_remarks.set_label(&shown.remarks);
+        }
+        imp.preview_remarks.set_visible(!shown.remarks.is_empty());
+        imp.continue_button.set_sensitive(shown.ready);
+        if shown.ready {
+            self.name();
         }
     }
 
     /// Looks for the name of the SIDs of the entry (holder, condition), then says the
     /// sentence again (`_nommer`).
-    fn name(&self, ace: &annuaire_codecs::sd::Ace) {
-        let imp = self.imp();
+    fn name(&self) {
         let Some(context) = writes::context(self) else {
             return;
         };
-        let unknown: HashSet<Sid> = annuaire_core::security::ace_sids(ace)
-            .into_iter()
-            .filter(|s| !imp.names.borrow().contains_key(s) && !imp.asked.borrow().contains(s))
-            .collect();
+        let unknown = self.change_draft(AceDraft::sids_to_name);
         if unknown.is_empty() {
             return;
         }
-        imp.asked.borrow_mut().extend(unknown.iter().copied());
         let (connection, weak) = (context.connection.clone(), self.downgrade());
         glib::spawn_future_local(async move {
-            let named: Result<Result<HashMap<Sid, SidName>, Failure>, _> =
-                gio::spawn_blocking(move || {
-                    annuaire_core::security::name_sids(&connection, unknown)
-                })
-                .await;
+            let named = gio::spawn_blocking(move || {
+                annuaire_core::security::name_sids(&connection, unknown)
+            })
+            .await;
             let Some(dialog) = weak.upgrade() else { return };
             // On failure, the SIDs stay as they are.
             if let Ok(Ok(names)) = named {
-                dialog.imp().names.borrow_mut().extend(names);
+                dialog.change_draft(|d| d.named(names));
                 dialog.input_changed();
             }
         });
@@ -778,10 +658,8 @@ impl AceDialog {
     /// `next`.
     fn proceed(&self) {
         let imp = self.imp();
-        let Some(input) = imp.input.borrow().clone() else {
-            return;
-        };
-        let Some(dn) = imp.reading.get().map(|r| r.dn.clone()) else {
+        let addition = imp.draft.borrow().as_ref().and_then(AceDraft::addition);
+        let Some(addition) = addition else {
             return;
         };
         if writes::context(self).is_none() {
@@ -789,32 +667,25 @@ impl AceDialog {
         }
         imp.continue_button.set_sensitive(false);
         let weak = self.downgrade();
-        let ace = input.ace.clone();
-        let target = dn.clone();
+        let (dn, title, remarks) = (
+            addition.dn.clone(),
+            addition.error_title.clone(),
+            addition.remarks.clone(),
+        );
         prepare(
             self,
             &dn,
-            tr("Cannot add"),
-            move |object| actions::add_aces(object, &[ace]),
+            title,
+            move |object| addition.build(object),
             move |changeset| {
                 let Some(dialog) = weak.upgrade() else { return };
                 dialog.imp().continue_button.set_sensitive(true);
                 let Some(changeset) = changeset else { return };
                 if changeset.operations.is_empty() {
-                    writes::show_error(
-                        &dialog,
-                        &tr("Nothing to add"),
-                        &tr("This entry is already present."),
-                        "",
-                    );
+                    let (title, message) = Addition::already_present();
+                    writes::show_error(&dialog, &title, &message, "");
                     return;
                 }
-                let mut remarks = vec![fill(
-                    &tr("Entry added on {dn}: {texte}"),
-                    &[("dn", &target), ("texte", &input.text)],
-                )];
-                remarks.extend(input.remarks.iter().cloned());
-                remarks.push(sv::undo_remark());
                 let after = dialog.downgrade();
                 propose(
                     &dialog,

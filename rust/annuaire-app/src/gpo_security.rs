@@ -7,47 +7,42 @@
 //! Four pages, each an `Adw.PreferencesPage` (Blueprint `gpo-securite-*.blp`) working on a
 //! common `SecurityContext`: what `security_policy::read_security` read on the PDC emulator,
 //! the names of the SIDs quoted, and a `gpo_security_views::Draft` where each page puts its
-//! changes. The GPO editor hosts these pages as they are (`SecuritySection`);
+//! changes, all held by the model without GTK (`gpo_security_model::SecuritySession`). The GPO
+//! editor hosts these pages as they are (`SecuritySection`);
 //! `SecurityDialog` presents them from the « Group Policy » window. « Save » reads the file
 //! again on the DC, replays the draft on it (`prepare_security`) and goes through the common
 //! preview: file, version, extension and, on Samba, domain object, in one changeset
 //! (ADR 0014).
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use annuaire_codecs::Sid;
-use annuaire_codecs::gpt_tmpl::{Inf, RestrictedGroup};
+use annuaire_codecs::gpt_tmpl::RestrictedGroup;
 use annuaire_core::cache::Source;
 use annuaire_core::changes::Report;
 use annuaire_core::gpo::Part;
-use annuaire_core::gpo_write::GpoError;
-use annuaire_core::model::Object;
-use annuaire_core::security::{self as s, SidName};
-use annuaire_core::security_policy::{self as sp, Kind, SecurityRead};
+use annuaire_core::security_policy::{self as sp, Kind};
 use annuaire_core::source::Item;
 use gtk::{gio, glib};
 
-use crate::catalog::AppCatalog;
 use crate::delegation::{MAX_RESULTS, candidate_row};
 use crate::errors;
 use crate::feed::Feed;
 use crate::gpo::gpo_error_message;
 use crate::gpo_dialogs::count_text;
 use crate::gpo_editor::{GpoEditor, Section};
-use crate::gpo_editor_views::{Anchor, ContentFile, EditorNode, Modification, NodeData};
-use crate::gpo_security_views::{self as gsv, Draft, SecurityPage};
-use crate::i18n::{fill, tr, tr_n};
+use crate::gpo_editor_views::{Anchor, ContentFile, EditorNode, Modification};
+use crate::gpo_security_model::{
+    self as gsm, Added, Principals, PrincipalsRequest, SecurityModel, SecuritySession, SessionState,
+};
+use crate::gpo_security_views::{self as gsv, GroupLists, SecurityPage};
+use crate::i18n::tr;
 use crate::scope::TemplateScope;
-use crate::security_views as secv;
-use crate::sheet_views as shv;
 use crate::writes::{self, Options};
-
-type Names = HashMap<Sid, SidName>;
 
 fn escape(text: &str) -> String {
     glib::markup_escape_text(text).to_string()
@@ -88,103 +83,53 @@ fn text_row(text: &str, name: &str) -> gtk::ListBoxRow {
     row
 }
 
-/// « Words » → « Words », first letter in upper case and the rest in lower case, as Python's
-/// `str.capitalize`.
-fn capitalize(text: &str) -> String {
-    let lower = text.to_lowercase();
-    let mut chars = lower.chars();
-    chars
-        .next()
-        .map_or_else(String::new, |c| c.to_uppercase().chain(chars).collect())
-}
-
 // --- Context --------------------------------------------------------------------------------------
 
-/// What the pages share: reading, names, draft, and the callback `changed`
-/// (`ContexteSecurite`).
+/// What the pages share: the session of the GPO (reading, names, draft), the source of the
+/// searches and the callback `changed` (`ContexteSecurite`).
 pub struct SecurityContext {
     pub source: Option<Arc<dyn Source>>,
-    pub security: SecurityRead,
-    pub names: RefCell<Names>,
-    pub draft: RefCell<Draft>,
+    session: Rc<RefCell<SecuritySession>>,
     changed: Box<dyn Fn()>,
 }
 
 impl std::fmt::Debug for SecurityContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SecurityContext")
-            .field("gpo", &self.security.name)
-            .finish_non_exhaustive()
+        f.debug_struct("SecurityContext").finish_non_exhaustive()
     }
 }
 
 impl SecurityContext {
-    pub fn new(
+    fn new(
         source: Option<Arc<dyn Source>>,
-        security: SecurityRead,
-        names: Names,
+        session: Rc<RefCell<SecuritySession>>,
         changed: Box<dyn Fn()>,
     ) -> Rc<Self> {
         Rc::new(Self {
             source,
-            security,
-            names: RefCell::new(names),
-            draft: RefCell::new(Draft::default()),
+            session,
             changed,
         })
     }
 
-    /// The content as the pages show it: read, plus the draft.
-    pub fn inf(&self) -> Inf {
-        self.draft
-            .borrow()
-            .apply(&self.security.inf)
-            .unwrap_or_else(|_| self.security.inf.clone())
+    /// What the model of the settings read answers; `None` while the GPO is read again.
+    fn read<R>(&self, f: impl FnOnce(&SecurityModel) -> R) -> Option<R> {
+        self.session.borrow().model().map(f)
+    }
+
+    /// A change of the draft; nothing while the GPO is read again.
+    fn write(&self, f: impl FnOnce(&mut SecurityModel)) {
+        if let Some(model) = self.session.borrow_mut().model_mut() {
+            f(model);
+        }
     }
 
     pub fn changed(&self) {
         (self.changed)();
     }
-
-    pub fn name(&self, entry: &str, name: &str) {
-        if let Some(sid) = gsv::entry_sid(entry) {
-            self.names.borrow_mut().entry(sid).or_insert(SidName {
-                sid,
-                name: name.to_owned(),
-                dn: String::new(),
-                classes: Vec::new(),
-            });
-        }
-    }
 }
 
 // --- Accounts and groups of a setting -------------------------------------------------------------
-
-/// Groups whose name or identifier starts with the input (restricted group) (`filtre_groupes`).
-pub fn groups_filter(input: &str) -> Option<String> {
-    use annuaire_core::search::{self as q, Value};
-    let text = input.trim();
-    if text.is_empty() {
-        return None;
-    }
-    let names: Vec<String> = ["name", "sAMAccountName"]
-        .iter()
-        .filter_map(|a| q::starts_with(a, text).ok())
-        .collect();
-    q::and(&[
-        q::eq("objectClass", Value::Text("group")).ok()?,
-        q::or(&names).ok()?,
-    ])
-    .ok()
-}
-
-fn object_sid(object: &Object) -> Option<Sid> {
-    match object {
-        Object::User { account, .. } | Object::Computer { account, .. } => account.sid,
-        Object::Group { sid, .. } => *sid,
-        _ => None,
-    }
-}
 
 /// What follows « Validate »: the entries (`None`: not defined).
 pub type Chosen = Box<dyn Fn(Option<Vec<String>>)>;
@@ -221,11 +166,11 @@ mod principals_imp {
         pub confirm_button: TemplateChild<gtk::Button>,
         pub context: OnceCell<Rc<SecurityContext>>,
         pub chosen: RefCell<Option<Chosen>>,
-        pub choose_group: Cell<bool>,
-        /// Adw.SwitchRow cannot be derived: the entry of each row is kept beside.
-        pub rows: RefCell<Vec<(adw::SwitchRow, String)>>,
+        /// The entries, what is kept, the results of the search (`gpo_security_model`).
+        pub model: RefCell<Principals>,
+        /// Adw.SwitchRow cannot be derived: the rows are kept in the order of the entries.
+        pub rows: RefCell<Vec<adw::SwitchRow>>,
         pub search: RefCell<Option<Rc<Feed>>>,
-        pub received: RefCell<Vec<(shv::ElementView, Option<Sid>)>>,
         pub ready: Cell<bool>,
     }
 
@@ -245,7 +190,7 @@ mod principals_imp {
             klass.bind_template();
             klass.set_template_scope(&TemplateScope::new::<super::PrincipalsDialog>(&[
                 ("defined_toggled", |d, _| {
-                    d.refresh();
+                    d.defined_toggled();
                     None
                 }),
                 ("search", |d, _| {
@@ -288,58 +233,47 @@ glib::wrapper! {
 }
 
 impl PrincipalsDialog {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        context: Rc<SecurityContext>,
-        title: &str,
-        subtitle: &str,
-        explanation: &str,
-        entries: Option<&[String]>,
-        chosen: Chosen,
-        choose_group: bool,
-        definable: bool,
-    ) -> Self {
+    pub fn new(context: Rc<SecurityContext>, request: &PrincipalsRequest, chosen: Chosen) -> Self {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
         let _ = imp.context.set(context.clone());
         *imp.chosen.borrow_mut() = Some(chosen);
-        imp.choose_group.set(choose_group);
-        dialog.set_title(title);
-        imp.title.set_title(title);
-        imp.title.set_subtitle(subtitle);
-        imp.explanation.set_label(explanation);
-        imp.explanation.set_visible(!explanation.is_empty());
-        for e in entries.unwrap_or_default() {
-            dialog.add_row(e, false);
+        let model = Principals::new(request);
+        dialog.set_title(&request.title);
+        imp.title.set_title(&request.title);
+        imp.title.set_subtitle(&request.subtitle);
+        imp.explanation.set_label(&request.explanation);
+        imp.explanation.set_visible(!request.explanation.is_empty());
+        let rows = model.rows.len();
+        let known = context
+            .read(|m| model.known(Some(&m.names)))
+            .unwrap_or_else(|| model.known(None));
+        let (defined, defined_visible, list_visible) =
+            (model.defined, model.defined_visible(), model.list_visible());
+        let (labels, tooltip) = (model.search_labels(), model.known_tooltip());
+        *imp.model.borrow_mut() = model;
+        for index in 0..rows {
+            dialog.add_row(index);
         }
         // Lists of a restricted group: always defined (the GPMC writes both lines).
-        imp.defined_switch
-            .set_active(entries.is_some() || !definable);
-        imp.defined_switch.set_visible(definable && !choose_group);
-        imp.current_group.set_visible(!choose_group);
-        imp.confirm_button.set_visible(!choose_group);
-        if choose_group {
-            imp.add_group.set_title(&tr("Group to restrict"));
-            imp.principal_entry
-                .set_placeholder_text(Some(&tr("Group name or identifier")));
+        imp.defined_switch.set_active(defined);
+        imp.defined_switch.set_visible(defined_visible);
+        imp.current_group.set_visible(list_visible);
+        imp.confirm_button.set_visible(list_visible);
+        if let Some((title, placeholder)) = labels {
+            imp.add_group.set_title(&title);
+            imp.principal_entry.set_placeholder_text(Some(&placeholder));
         }
-        for text in gsv::KNOWN_PRINCIPALS {
-            if choose_group && !text.starts_with("S-1-5-32-") {
-                continue;
-            }
-            let entry = annuaire_codecs::gpt_tmpl::sid_entry(text);
+        for principal in known {
             let row = adw::ActionRow::builder()
-                .title(escape(&gsv::entry_name(&entry, Some(&context.names.borrow()))).as_str())
-                .subtitle(text)
+                .title(escape(&principal.title).as_str())
+                .subtitle(principal.sid.as_str())
                 .activatable(true)
                 .build();
             row.add_suffix(&gtk::Image::from_icon_name("list-add-symbolic"));
-            row.set_tooltip_text(Some(&if choose_group {
-                tr("Choose")
-            } else {
-                tr("Add")
-            }));
+            row.set_tooltip_text(Some(&tooltip));
             let weak = dialog.downgrade();
+            let entry = principal.entry;
             row.connect_activated(move |_| {
                 if let Some(d) = weak.upgrade() {
                     d.add(&entry, "");
@@ -364,39 +298,42 @@ impl PrincipalsDialog {
 
     // --- Current rows ------------------------------------------------------------------------
 
-    fn add_row(&self, entry: &str, new: bool) {
+    /// The row of the entry `index` of the model, appended to the list.
+    fn add_row(&self, index: usize) {
         let imp = self.imp();
-        let name = gsv::entry_name(entry, Some(&self.context().names.borrow()));
+        let Some(entry) = imp.model.borrow().rows.get(index).cloned() else {
+            return;
+        };
+        let (name, subtitle) = self
+            .context()
+            .read(|m| Principals::row_texts(&entry, Some(&m.names)))
+            .unwrap_or_else(|| Principals::row_texts(&entry, None));
         let row = adw::SwitchRow::builder()
             .title(escape(&name).as_str())
             .active(true)
             .build();
-        let detail = gsv::entry_sid(entry)
-            .map_or_else(|| tr("account name, without SID"), |s| s.to_string());
-        let subtitle = if new {
-            fill(&tr("Will be added · {d}"), &[("d", &detail)])
-        } else {
-            detail
-        };
         row.set_subtitle(&escape(&subtitle));
         let weak = self.downgrade();
-        row.connect_active_notify(move |_| {
+        row.connect_active_notify(move |row| {
             if let Some(d) = weak.upgrade() {
+                d.imp()
+                    .model
+                    .borrow_mut()
+                    .set_active(index, row.is_active());
                 d.refresh();
             }
         });
         imp.current_list.append(&row);
-        imp.rows.borrow_mut().push((row, entry.to_owned()));
+        imp.rows.borrow_mut().push(row);
     }
 
-    fn entries(&self) -> Vec<String> {
-        self.imp()
-            .rows
-            .borrow()
-            .iter()
-            .filter(|(row, _)| row.is_active())
-            .map(|(_, e)| e.clone())
-            .collect()
+    /// The switch « Define » moved (`defined_toggled`).
+    fn defined_toggled(&self) {
+        let imp = self.imp();
+        if imp.ready.get() {
+            imp.model.borrow_mut().defined = imp.defined_switch.is_active();
+        }
+        self.refresh();
     }
 
     fn refresh(&self) {
@@ -404,18 +341,12 @@ impl PrincipalsDialog {
         if !imp.ready.get() {
             return;
         }
-        let defined = imp.choose_group.get() || imp.defined_switch.is_active();
-        imp.current_group.set_sensitive(defined);
-        if imp.choose_group.get() {
+        let model = imp.model.borrow();
+        imp.current_group.set_sensitive(model.list_sensitive());
+        if model.choose_group {
             return;
         }
-        let description = if !defined {
-            tr("Not defined: the GPO says nothing about this setting.")
-        } else if self.entries().is_empty() {
-            tr("No one: the list is defined and empty.")
-        } else {
-            String::new()
-        };
+        let description = model.description();
         imp.current_group
             .set_description((!description.is_empty()).then_some(description.as_str()));
     }
@@ -432,13 +363,8 @@ impl PrincipalsDialog {
         self.stop();
         let imp = self.imp();
         empty(&imp.candidates_list);
-        imp.received.borrow_mut().clear();
-        let text = imp.principal_entry.text();
-        let filter = if imp.choose_group.get() {
-            groups_filter(&text)
-        } else {
-            secv::delegates_filter(&text)
-        };
+        imp.model.borrow_mut().clear_candidates();
+        let filter = imp.model.borrow().filter(&imp.principal_entry.text());
         imp.candidates_list.set_visible(false);
         let (Some(filter), Some(source)) = (filter, self.context().source.clone()) else {
             imp.candidates_count.set_label("");
@@ -454,25 +380,15 @@ impl PrincipalsDialog {
                     return;
                 };
                 let imp = dialog.imp();
-                let tooltip = if imp.choose_group.get() {
-                    tr("Choose this group")
-                } else {
-                    tr("Add")
+                let (shown, tooltip, n) = {
+                    let mut model = imp.model.borrow_mut();
+                    let shown = model.receive(&items, MAX_RESULTS);
+                    (shown, model.candidate_tooltip(), model.received())
                 };
-                for item in &items {
-                    let view = shv::element_from_item(item);
-                    if imp.received.borrow().len() < MAX_RESULTS {
-                        imp.candidates_list.append(&candidate_row(&view, &tooltip));
-                    }
-                    let sid = match item {
-                        Item::Object(object) => object_sid(object),
-                        Item::Unreadable { .. } => None,
-                    };
-                    imp.received.borrow_mut().push((view, sid));
+                for view in &shown {
+                    imp.candidates_list.append(&candidate_row(view, &tooltip));
                 }
-                imp.candidates_list
-                    .set_visible(!imp.received.borrow().is_empty());
-                let n = imp.received.borrow().len();
+                imp.candidates_list.set_visible(n > 0);
                 imp.candidates_count.set_label(&count_text(n, false));
             },
             move |error| {
@@ -486,7 +402,7 @@ impl PrincipalsDialog {
                         .candidates_count
                         .set_label(&errors::search_problem(&error, &domain).message),
                     None => {
-                        let n = imp.received.borrow().len();
+                        let n = imp.model.borrow().received();
                         imp.candidates_count.set_label(&count_text(n, true));
                     }
                 }
@@ -497,20 +413,11 @@ impl PrincipalsDialog {
 
     fn candidate_chosen(&self, row: &gtk::ListBoxRow) {
         let dn = row.widget_name().to_string();
-        let found = self
-            .imp()
-            .received
-            .borrow()
-            .iter()
-            .find(|(v, _)| v.dn == dn)
-            .cloned();
-        let Some((view, sid)) = found else { return };
-        let name = if view.title.is_empty() {
-            view.dn.clone()
-        } else {
-            view.title.clone()
+        let Some(candidate) = self.imp().model.borrow().candidate(&dn) else {
+            return;
         };
-        if let Some(sid) = sid {
+        let name = candidate.name();
+        if let Some(sid) = candidate.sid {
             self.add(&gsv::entry(&sid), &name);
             return;
         }
@@ -520,14 +427,10 @@ impl PrincipalsDialog {
         let weak = self.downgrade();
         let domain = source.profile().domain.clone();
         glib::spawn_future_local(async move {
-            let read = gio::spawn_blocking(move || source.record(&dn, &["objectSid"])).await;
+            let read = gio::spawn_blocking(move || gsm::read_sid(source.as_ref(), &dn)).await;
             let Some(dialog) = weak.upgrade() else { return };
             match read {
-                Ok(Ok(record)) => {
-                    let sid = record
-                        .as_ref()
-                        .and_then(|r| r.values("objectSid").first().cloned())
-                        .and_then(|v| Sid::decode(&v).ok());
+                Ok(Ok(sid)) => {
                     if let Some(sid) = sid {
                         dialog.add(&gsv::entry(&sid), &name);
                     }
@@ -536,7 +439,7 @@ impl PrincipalsDialog {
                     let problem = errors::failure_problem(&failure, &domain);
                     writes::show_error(
                         &dialog,
-                        &tr("Unreadable SID"),
+                        &gsm::unreadable_sid_title(),
                         &problem.message,
                         &problem.detail,
                     );
@@ -549,37 +452,39 @@ impl PrincipalsDialog {
     fn add(&self, entry: &str, name: &str) {
         let imp = self.imp();
         if !name.is_empty() {
-            self.context().name(entry, name);
+            self.context().write(|m| m.name(entry, name));
         }
-        if imp.choose_group.get() {
-            let chosen = imp.chosen.take();
-            self.close();
-            if let Some(chosen) = chosen {
-                chosen(Some(vec![entry.to_owned()]));
+        let added = imp.model.borrow_mut().add(entry);
+        match added {
+            Added::Chosen(entry) => {
+                let chosen = imp.chosen.take();
+                self.close();
+                if let Some(chosen) = chosen {
+                    chosen(Some(vec![entry]));
+                }
             }
-            return;
+            Added::Reactivated(index) => {
+                // Adding someone means defining the setting.
+                imp.defined_switch.set_active(true);
+                let row = imp.rows.borrow().get(index).cloned();
+                if let Some(row) = row {
+                    row.set_active(true);
+                }
+            }
+            Added::Appended(index) => {
+                // Adding someone means defining the setting.
+                imp.defined_switch.set_active(true);
+                self.add_row(index);
+                imp.principal_entry.set_text("");
+                self.refresh();
+                imp.confirm_button.grab_focus();
+            }
         }
-        // Adding someone means defining the setting.
-        imp.defined_switch.set_active(true);
-        let existing = imp
-            .rows
-            .borrow()
-            .iter()
-            .find(|(_, e)| e.eq_ignore_ascii_case(entry))
-            .map(|(row, _)| row.clone());
-        if let Some(row) = existing {
-            row.set_active(true);
-            return;
-        }
-        self.add_row(entry, true);
-        imp.principal_entry.set_text("");
-        self.refresh();
-        imp.confirm_button.grab_focus();
     }
 
     fn validate(&self) {
         let imp = self.imp();
-        let result = imp.defined_switch.is_active().then(|| self.entries());
+        let result = imp.model.borrow().result();
         let chosen = imp.chosen.take();
         self.close();
         if let Some(chosen) = chosen {
@@ -594,7 +499,7 @@ impl PrincipalsDialog {
         if let Some(e) = entry {
             self.add(e, "");
         }
-        if validate && !self.imp().choose_group.get() {
+        if validate && !self.imp().model.borrow().choose_group {
             self.validate();
         }
     }
@@ -605,7 +510,6 @@ impl PrincipalsDialog {
 /// A row of account setting: switch « Define », value, explanation (`_Reglage`).
 pub struct SettingRow {
     setting: &'static sp::SettingDef,
-    origin: Option<i64>,
     domain: String,
     row: adw::ExpanderRow,
     number: Option<adw::SpinRow>,
@@ -623,30 +527,23 @@ impl std::fmt::Debug for SettingRow {
 }
 
 impl SettingRow {
+    /// What the controls hold.
+    fn form(&self) -> gsm::SettingForm {
+        gsm::SettingForm {
+            defined: self.row.enables_expansion(),
+            enabled: self.toggle.as_ref().is_some_and(|t| t.is_active()),
+            never: self.never.as_ref().is_some_and(|n| n.is_active()),
+            #[allow(clippy::cast_possible_truncation)]
+            number: self.number.as_ref().map_or(0, |n| n.value() as i64),
+        }
+    }
+
     fn value(&self) -> Option<i64> {
-        if !self.row.enables_expansion() {
-            return None;
-        }
-        if let Some(t) = &self.toggle {
-            return Some(i64::from(t.is_active()));
-        }
-        if let (Some(never), Some(n)) = (&self.never, self.setting.never)
-            && never.is_active()
-        {
-            return Some(n);
-        }
-        #[allow(clippy::cast_possible_truncation)]
-        self.number.as_ref().map(|n| n.value() as i64)
+        self.form().value(self.setting)
     }
 
     fn subtitle(&self, value: Option<i64>) {
-        let mut text = gsv::value_text(self.setting, value);
-        if !self.domain.is_empty() {
-            text = fill(
-                &tr("{gpo} · domain: {domaine}"),
-                &[("gpo", &text), ("domaine", &self.domain)],
-            );
-        }
+        let text = gsm::setting_subtitle(self.setting, value, &self.domain);
         self.row.set_subtitle(&escape(&text));
         if let (Some(number), Some(never)) = (&self.number, &self.never) {
             number.set_sensitive(!never.is_active());
@@ -719,25 +616,21 @@ impl AccountsPage {
             SecurityPage::Password => "mot-de-passe",
             _ => "verrouillage",
         });
-        let banner = gsv::accounts_banner(&context.security);
-        imp.scope_group.set_title(&escape(&banner.title));
-        imp.scope_text.set_label(&banner.text);
-        if banner.alert {
-            imp.scope_text.add_css_class("warning");
+        if let Some(banner) = context.read(SecurityModel::accounts_banner) {
+            imp.scope_group.set_title(&escape(&banner.title));
+            imp.scope_text.set_label(&banner.text);
+            if banner.alert {
+                imp.scope_text.add_css_class("warning");
+            }
         }
         imp.page.set(page.settings_page());
-        let psos = if page == SecurityPage::Password {
-            context.security.psos.clone()
-        } else {
-            Vec::new()
-        };
+        let psos = context.read(|m| m.pso_rows(page)).unwrap_or_default();
         let _ = imp.context.set(context);
         obj.reload();
-        for pso in &psos {
-            let (title, summary) = gsv::pso_text(pso, &HashMap::new());
+        for (title, summary) in &psos {
             let row = adw::ActionRow::builder()
-                .title(escape(&title).as_str())
-                .subtitle(escape(&summary).as_str())
+                .title(escape(title).as_str())
+                .subtitle(escape(summary).as_str())
                 .subtitle_lines(0)
                 .build();
             imp.pso_list.append(&row);
@@ -754,12 +647,13 @@ impl AccountsPage {
         let imp = self.imp();
         empty(&imp.settings_list);
         let Some(page) = imp.page.get() else { return };
-        let context = self.context().clone();
-        let rows: Vec<Rc<SettingRow>> =
-            gsv::setting_rows(page, &context.inf(), Some(&context.security.domain))
-                .into_iter()
-                .map(|line| self.setting_row(&line))
-                .collect();
+        let rows: Vec<Rc<SettingRow>> = self
+            .context()
+            .read(|m| m.setting_rows(page))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|line| self.setting_row(&line))
+            .collect();
         for r in &rows {
             imp.settings_list.append(&r.row);
         }
@@ -774,40 +668,38 @@ impl AccountsPage {
             .show_enable_switch(true)
             .title_lines(0)
             .build();
-        let value = line.value.unwrap_or(r.suggested);
+        let form = gsm::SettingForm::of(line);
         let (mut number, mut never, mut toggle) = (None, None, None);
         if r.kind == Kind::Boolean {
             let t = adw::SwitchRow::builder()
-                .title(tr("Enabled").as_str())
-                .active(value != 0)
+                .title(gsm::enabled_label().as_str())
+                .active(form.enabled)
                 .build();
             expander.add_row(&t);
             toggle = Some(t);
         } else {
             #[allow(clippy::cast_precision_loss)]
             let n = adw::SpinRow::with_range(r.minimum as f64, r.maximum as f64, 1.0);
-            n.set_title(&escape(&capitalize(&gsv::setting_unit(r.key))));
-            let unlimited = r.never == Some(value);
+            n.set_title(&escape(&gsm::unit_title(r.key)));
             #[allow(clippy::cast_precision_loss)]
-            n.set_value(if unlimited { r.suggested } else { value } as f64);
+            n.set_value(form.number as f64);
             expander.add_row(&n);
             number = Some(n);
             if r.never.is_some() {
                 let j = adw::SwitchRow::builder()
                     .title(escape(&gsv::never_text(r.key)).as_str())
-                    .active(unlimited)
+                    .active(form.never)
                     .build();
                 expander.add_row(&j);
                 never = Some(j);
             }
         }
-        expander.add_row(&text_row(&line.explanation(), &tr("Explanation")));
+        expander.add_row(&text_row(&line.explanation(), &gsm::explanation_label()));
         name_widget(&expander, &title);
-        expander.set_enable_expansion(line.value.is_some());
+        expander.set_enable_expansion(form.defined);
         expander.set_expanded(false);
         let row = Rc::new(SettingRow {
             setting: r,
-            origin: sp::value(&self.context().security.inf, r),
             domain: line.domain.clone(),
             row: expander,
             number,
@@ -825,10 +717,7 @@ impl AccountsPage {
                     return;
                 }
                 let value = row.value();
-                context
-                    .draft
-                    .borrow_mut()
-                    .set_setting(row.setting.key, value, row.origin);
+                context.write(|m| m.set_setting(row.setting, value));
                 row.subtitle(value);
                 context.changed();
             }
@@ -968,18 +857,27 @@ impl RightsPage {
     fn reload(&self) {
         let imp = self.imp();
         empty(&imp.rights_list);
-        let rows = gsv::right_rows(&self.context().inf());
+        let rows = self
+            .context()
+            .read(SecurityModel::right_rows)
+            .unwrap_or_default();
         for line in &rows {
             imp.rights_list.append(&self.row(line));
         }
         *imp.rows.borrow_mut() = rows;
     }
 
+    /// The accounts and groups of a right, in clear.
+    fn names_list(&self, entries: Option<&[String]>) -> String {
+        self.context()
+            .read(|m| m.names_list(entries))
+            .unwrap_or_else(|| gsv::names_list(entries, None))
+    }
+
     fn row(&self, line: &gsv::RightRow) -> adw::ActionRow {
-        let names = self.context().names.borrow();
         let row = adw::ActionRow::builder()
             .title(escape(&line.title).as_str())
-            .subtitle(escape(&gsv::names_list(line.entries.as_deref(), Some(&names))).as_str())
+            .subtitle(escape(&self.names_list(line.entries.as_deref())).as_str())
             .activatable(true)
             .title_lines(0)
             .subtitle_lines(0)
@@ -987,7 +885,7 @@ impl RightsPage {
         row.set_widget_name(&line.name);
         if line.sensitive {
             let icon = gtk::Image::from_icon_name("dialog-warning-symbolic");
-            let text = tr("Right that gives control of the machine");
+            let text = gsm::sensitive_right_text();
             icon.set_tooltip_text(Some(&text));
             name_widget(&icon, &text);
             row.add_suffix(&icon);
@@ -997,15 +895,14 @@ impl RightsPage {
     }
 
     fn visible_row(&self, row: &gtk::ListBoxRow) -> bool {
-        let text = self.imp().filter_entry.text().trim().to_lowercase();
-        if text.is_empty() || row.downcast_ref::<adw::ActionRow>().is_none() {
+        if row.downcast_ref::<adw::ActionRow>().is_none() {
             return true;
         }
-        let name = row.widget_name();
-        self.imp().rows.borrow().iter().any(|l| {
-            l.name == name.as_str()
-                && (l.title.to_lowercase().contains(&text) || l.name.to_lowercase().contains(&text))
-        })
+        gsm::right_visible(
+            &self.imp().rows.borrow(),
+            row.widget_name().as_str(),
+            &self.imp().filter_entry.text(),
+        )
     }
 
     fn right_chosen(&self, row: &gtk::ListBoxRow) {
@@ -1021,26 +918,20 @@ impl RightsPage {
             return;
         };
         let context = self.context().clone();
-        let origin = context.security.inf.right(&line.name);
+        let Some(request) = context.read(|m| m.right_request(&line)) else {
+            return;
+        };
         let (weak, row) = (self.downgrade(), row.clone());
         let chosen_line = line.clone();
         PrincipalsDialog::new(
-            context.clone(),
-            &line.title,
-            &context.security.name,
-            &line.explanation,
-            line.entries.as_deref(),
+            context,
+            &request,
             Box::new(move |entries| {
                 let Some(page) = weak.upgrade() else { return };
                 let context = page.context().clone();
-                context.draft.borrow_mut().set_right(
-                    &chosen_line.name,
-                    entries.clone(),
-                    origin.clone(),
-                );
+                context.write(|m| m.set_right(&chosen_line.name, entries.clone()));
                 if let Some(r) = row.downcast_ref::<adw::ActionRow>() {
-                    let names = context.names.borrow();
-                    r.set_subtitle(&escape(&gsv::names_list(entries.as_deref(), Some(&names))));
+                    r.set_subtitle(&escape(&page.names_list(entries.as_deref())));
                 }
                 if let Some(l) = page
                     .imp()
@@ -1053,8 +944,6 @@ impl RightsPage {
                 }
                 context.changed();
             }),
-            false,
-            true,
         )
         .present(Some(self));
     }
@@ -1085,7 +974,6 @@ mod groups_imp {
         #[template_child]
         pub groups_list: TemplateChild<gtk::ListBox>,
         pub context: OnceCell<Rc<SecurityContext>>,
-        pub added: RefCell<Vec<String>>,
     }
 
     impl std::fmt::Debug for GroupsPage {
@@ -1144,75 +1032,41 @@ impl GroupsPage {
         self.imp().context.get().expect("set by new")
     }
 
-    fn origin(&self, group: &str) -> Option<RestrictedGroup> {
-        self.context()
-            .security
-            .inf
-            .restricted_groups()
-            .into_iter()
-            .find(|x| x.group.eq_ignore_ascii_case(group))
-    }
-
     fn reload(&self) {
         let imp = self.imp();
         empty(&imp.groups_list);
-        let mut groups: Vec<RestrictedGroup> = self.context().inf().restricted_groups();
-        for added in imp.added.borrow().iter() {
-            if !groups.iter().any(|g| g.group.eq_ignore_ascii_case(added)) {
-                groups.push(RestrictedGroup {
-                    group: added.clone(),
-                    members: None,
-                    member_of: None,
-                });
-            }
-        }
+        let groups = self
+            .context()
+            .read(SecurityModel::group_rows)
+            .unwrap_or_default();
+        let labels = gsm::group_labels();
         if groups.is_empty() {
             let row = adw::ActionRow::builder()
-                .title(tr("No restricted group").as_str())
-                .subtitle(tr("The GPO does not touch any group membership.").as_str())
+                .title(labels.none_title.as_str())
+                .subtitle(labels.none_text.as_str())
                 .build();
             imp.groups_list.append(&row);
         }
         for x in &groups {
-            imp.groups_list.append(&self.row(x));
+            imp.groups_list.append(&self.row(x, &labels));
         }
     }
 
-    fn row(&self, x: &RestrictedGroup) -> adw::ExpanderRow {
-        let names = self.context().names.borrow().clone();
-        let title = gsv::entry_name(&x.group, Some(&names));
+    fn row(&self, shown: &gsm::GroupRow, labels: &gsm::GroupLabels) -> adw::ExpanderRow {
+        let x = &shown.group;
         let expander = adw::ExpanderRow::builder()
-            .title(escape(&title).as_str())
+            .title(escape(&shown.title).as_str())
             .build();
-        name_widget(&expander, &title);
-        let summary = if x.members.is_none() && x.member_of.is_none() {
-            tr("To be defined: choose its members or the groups it is a member of.")
-        } else {
-            fill(
-                &tr("Members: {m} · Member of: {d}"),
-                &[
-                    ("m", &gsv::members_text(x.members.as_deref(), Some(&names))),
-                    ("d", &gsv::names_list(x.member_of.as_deref(), Some(&names))),
-                ],
-            )
-        };
-        expander.set_subtitle(&escape(&summary));
+        name_widget(&expander, &shown.title);
+        expander.set_subtitle(&escape(&shown.summary));
         expander.set_subtitle_lines(0);
         for (title, text, members) in [
-            (
-                tr("Members of this group"),
-                gsv::members_text(x.members.as_deref(), Some(&names)),
-                true,
-            ),
-            (
-                tr("This group is a member of"),
-                gsv::names_list(x.member_of.as_deref(), Some(&names)),
-                false,
-            ),
+            (&labels.members, &shown.members, true),
+            (&labels.member_of, &shown.member_of, false),
         ] {
             let line = adw::ActionRow::builder()
                 .title(title.as_str())
-                .subtitle(escape(&text).as_str())
+                .subtitle(escape(text).as_str())
                 .activatable(true)
                 .subtitle_lines(0)
                 .build();
@@ -1226,7 +1080,7 @@ impl GroupsPage {
             expander.add_row(&line);
         }
         let remove = gtk::Button::builder()
-            .label(tr("Remove this restricted group").as_str())
+            .label(labels.remove.as_str())
             .halign(gtk::Align::Start)
             .margin_top(6)
             .margin_bottom(6)
@@ -1244,128 +1098,72 @@ impl GroupsPage {
             .activatable(false)
             .selectable(false)
             .build();
-        name_widget(&holder, &tr("Remove this restricted group"));
+        name_widget(&holder, &labels.remove);
         expander.add_row(&holder);
         expander
     }
 
-    fn put(&self, group: &str, lists: Option<(Vec<String>, Vec<String>)>) {
-        let before = self.origin(group).map(|o| {
-            (
-                o.members.unwrap_or_default(),
-                o.member_of.unwrap_or_default(),
-            )
-        });
-        self.context()
-            .draft
-            .borrow_mut()
-            .set_group(group, lists, before);
+    /// A change of the draft made by `change`, then the list and the editor told.
+    fn put(&self, change: impl FnOnce(&mut SecurityModel)) {
+        self.context().write(change);
         self.reload();
         self.context().changed();
     }
 
     fn modify(&self, x: &RestrictedGroup, members: bool) {
         let context = self.context().clone();
-        let name = gsv::entry_name(&x.group, Some(&context.names.borrow()));
-        let (title, explanation) = if members {
-            (
-                fill(&tr("Members of {g}"), &[("g", &name)]),
-                tr(
-                    "The group's members on each computer will be exactly these: the others are removed each time the policy applies. An empty list empties the group (except a domain group, which computers do not change).",
-                ),
-            )
-        } else {
-            (
-                fill(&tr("{g} is a member of"), &[("g", &name)]),
-                tr(
-                    "The group is added to these groups on each computer, without removing their other members.",
-                ),
-            )
+        let Some(request) = context.read(|m| m.group_request(x, members)) else {
+            return;
         };
         let (weak, group) = (self.downgrade(), x.clone());
-        let entries = if members {
-            x.members.clone()
-        } else {
-            x.member_of.clone()
-        };
         PrincipalsDialog::new(
-            context.clone(),
-            &title,
-            &context.security.name,
-            &explanation,
-            entries.as_deref(),
+            context,
+            &request,
             Box::new(move |entries| {
                 let Some(page) = weak.upgrade() else { return };
-                let list = entries.unwrap_or_default();
-                let lists = if members {
-                    (list, group.member_of.clone().unwrap_or_default())
-                } else {
-                    (group.members.clone().unwrap_or_default(), list)
-                };
-                page.put(&group.group, Some(lists));
+                page.put(|m| m.set_group_list(&group, members, entries));
             }),
-            false,
-            false,
         )
         .present(Some(self));
     }
 
     fn remove(&self, x: &RestrictedGroup) {
-        self.imp()
-            .added
-            .borrow_mut()
-            .retain(|a| !a.eq_ignore_ascii_case(&x.group));
-        if self.origin(&x.group).is_none() {
-            self.context().draft.borrow_mut().forget_group(&x.group);
-            self.reload();
-            self.context().changed();
-        } else {
-            self.put(&x.group, None);
-        }
+        self.put(|m| m.remove_group(&x.group));
     }
 
     fn add(&self) {
         let context = self.context().clone();
+        let Some(request) = context.read(SecurityModel::add_group_request) else {
+            return;
+        };
         let weak = self.downgrade();
         PrincipalsDialog::new(
-            context.clone(),
-            &tr("Add a restricted group"),
-            &context.security.name,
-            &tr("Choose the group whose membership the GPO will set on the computers."),
-            None,
+            context,
+            &request,
             Box::new(move |entries| {
                 let Some(page) = weak.upgrade() else { return };
                 let Some(group) = entries.and_then(|e| e.into_iter().next()) else {
                     return;
                 };
-                let present = page
-                    .context()
-                    .inf()
-                    .restricted_groups()
-                    .iter()
-                    .any(|x| x.group.eq_ignore_ascii_case(&group));
-                if !present && !page.imp().added.borrow().contains(&group) {
-                    page.imp().added.borrow_mut().push(group);
-                }
+                page.context().write(|m| m.add_group(group));
                 page.reload();
             }),
-            true,
-            true,
         )
         .present(Some(self));
     }
 
     /// Adds the group `entry` with these members (trials).
     pub fn trial_put(&self, entry: &str, members: Vec<String>) {
-        self.put(entry, Some((members, Vec::new())));
+        let lists: GroupLists = (members, Vec::new());
+        self.put(|m| m.put_group(entry, Some(lists)));
     }
 
     /// Removes the restricted group `entry` (trials).
     pub fn trial_remove(&self, entry: &str) {
         let x = self
             .context()
-            .inf()
-            .restricted_groups()
+            .read(|m| m.inf().restricted_groups())
+            .unwrap_or_default()
             .into_iter()
             .find(|g| g.group.eq_ignore_ascii_case(entry));
         if let Some(x) = x {
@@ -1381,41 +1179,6 @@ fn page_of(context: &Rc<SecurityContext>, page: SecurityPage) -> adw::Preference
         SecurityPage::Groups => GroupsPage::new(context.clone()).upcast(),
         _ => AccountsPage::new(context.clone(), page).upcast(),
     }
-}
-
-fn page_key(page: SecurityPage) -> &'static str {
-    match page {
-        SecurityPage::Password => "mot-de-passe",
-        SecurityPage::Lockout => "verrouillage",
-        SecurityPage::Rights => "droits",
-        SecurityPage::Groups => "groupes",
-    }
-}
-
-fn page_of_key(key: &str) -> Option<SecurityPage> {
-    SecurityPage::ALL.into_iter().find(|p| page_key(*p) == key)
-}
-
-/// Reads the security settings of the GPO and names the SIDs they quote. Blocking.
-fn read_named(
-    connection: &annuaire_core::Connection,
-    dn: &str,
-    contents: Option<Option<Vec<u8>>>,
-) -> Result<(SecurityRead, Names), GpoError> {
-    let mut security = sp::read_security(connection, dn)?;
-    if let Some(content) = contents {
-        // The content shown is the one the editor read (same batch as the other sections).
-        security.inf = match &content {
-            Some(bytes) if !bytes.is_empty() => {
-                Inf::read(bytes).map_err(|e| GpoError::Invalid(e.to_string()))?
-            }
-            _ => Inf::new_gpmc(),
-        };
-        security.exists = content.is_some();
-    }
-    let sids: HashSet<Sid> = gsv::sids(&security.inf);
-    let names = s::name_sids(connection, sids).unwrap_or_default();
-    Ok((security, names))
 }
 
 // --- Dialog -------------------------------------------------------------------------------------
@@ -1448,6 +1211,8 @@ mod dialog_imp {
         pub gpo: OnceCell<(String, String)>,
         pub read_only: Cell<bool>,
         pub when_done: RefCell<Option<WhenDone>>,
+        /// The GPO from its reading to its writing (`gpo_security_model`).
+        pub session: Rc<RefCell<SecuritySession>>,
         pub context: RefCell<Option<Rc<SecurityContext>>>,
         pub pages: RefCell<HashMap<&'static str, adw::PreferencesPage>>,
         pub page_rows: RefCell<Vec<(SecurityPage, adw::ActionRow)>>,
@@ -1539,7 +1304,7 @@ impl SecurityDialog {
                 .activatable(true)
                 .sensitive(false)
                 .build();
-            row.set_widget_name(page_key(page));
+            row.set_widget_name(gsm::page_key(page));
             row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
             imp.pages_list.append(&row);
             imp.page_rows.borrow_mut().push((page, row));
@@ -1548,72 +1313,69 @@ impl SecurityDialog {
         dialog
     }
 
-    fn read(&self) {
-        let imp = self.imp();
-        imp.state
-            .set_label(&tr("Reading the GPO on the PDC emulator…"));
-        let connection = imp.connection.get().expect("set by new").clone();
-        let dn = imp.gpo.get().expect("set by new").0.clone();
-        let domain = imp
+    fn domain(&self) -> String {
+        self.imp()
             .source
             .borrow()
             .as_ref()
             .map(|s| s.profile().domain.clone())
-            .unwrap_or_default();
+            .unwrap_or_default()
+    }
+
+    fn read(&self) {
+        let imp = self.imp();
+        imp.state.set_label(&gsm::reading_text());
+        let connection = imp.connection.get().expect("set by new").clone();
+        let dn = imp.gpo.get().expect("set by new").0.clone();
+        let domain = self.domain();
+        let step = imp.session.borrow_mut().open();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let read = gio::spawn_blocking(move || read_named(&connection, &dn, None)).await;
+            let read = gio::spawn_blocking(move || step.run(&connection, &dn)).await;
             let Some(dialog) = weak.upgrade() else { return };
-            match read {
-                Ok(Ok((security, names))) => dialog.named(security, names),
-                Ok(Err(error)) => {
-                    let (message, detail) = gpo_error_message(&error, &domain);
+            let Ok(outcome) = read else { return };
+            let session = dialog.imp().session.clone();
+            if !session.borrow_mut().loaded(outcome) {
+                return;
+            }
+            let error = session
+                .borrow()
+                .error()
+                .map(|error| gpo_error_message(error, &domain));
+            match error {
+                None => dialog.named(),
+                Some((message, detail)) => {
                     dialog
                         .imp()
                         .state
-                        .set_label(&fill(&tr("Cannot read: {e}"), &[("e", &message)]));
-                    writes::show_error(
-                        &dialog,
-                        &tr("Security settings unreadable"),
-                        &message,
-                        &detail,
-                    );
+                        .set_label(&gsm::cannot_read_text(&message));
+                    writes::show_error(&dialog, &gsm::unreadable_title(), &message, &detail);
                 }
-                Err(_) => {}
             }
         });
     }
 
-    fn named(&self, security: SecurityRead, names: Names) {
+    /// The GPO is read: the pages can be opened.
+    fn named(&self) {
         let imp = self.imp();
         let weak = self.downgrade();
-        let exists = security.exists;
-        let inf = security.inf.clone();
         let context = SecurityContext::new(
             imp.source.borrow().clone(),
-            security,
-            names,
+            imp.session.clone(),
             Box::new(move || {
                 if let Some(d) = weak.upgrade() {
                     d.changed();
                 }
             }),
         );
+        let state = context
+            .read(|m| m.state_text(imp.read_only.get()))
+            .unwrap_or_default();
         *imp.context.borrow_mut() = Some(context);
         imp.pages.borrow_mut().clear();
-        let mut state = if exists {
-            tr("GptTmpl.inf file read on the PDC emulator.")
-        } else {
-            tr("This GPO has no security settings yet: the file will be created.")
-        };
-        if imp.read_only.get() {
-            state.push(' ');
-            state.push_str(&tr("Read-only profile: nothing will be written."));
-        }
         imp.state.set_label(&state);
-        for (page, row) in imp.page_rows.borrow().iter() {
+        for (_, row) in imp.page_rows.borrow().iter() {
             row.set_sensitive(true);
-            row.set_subtitle(&gsv::page_summary(*page, &inf));
         }
         self.changed();
     }
@@ -1621,10 +1383,11 @@ impl SecurityDialog {
     /// Pushes the page `key` (`ouvrir`).
     pub fn open(&self, key: &str) {
         let imp = self.imp();
-        let (Some(context), Some(page)) = (imp.context.borrow().clone(), page_of_key(key)) else {
+        let (Some(context), Some(page)) = (imp.context.borrow().clone(), gsm::page_of_key(key))
+        else {
             return;
         };
-        let k = page_key(page);
+        let k = gsm::page_key(page);
         let widget = imp
             .pages
             .borrow_mut()
@@ -1642,24 +1405,15 @@ impl SecurityDialog {
         let imp = self.imp();
         let mut n = 0;
         if let Some(context) = imp.context.borrow().as_ref() {
-            n = context.draft.borrow().len();
-            let inf = context.inf();
-            for (page, row) in imp.page_rows.borrow().iter() {
-                row.set_subtitle(&gsv::page_summary(*page, &inf));
+            n = context.read(SecurityModel::changes).unwrap_or(0);
+            let summaries = context
+                .read(SecurityModel::page_summaries)
+                .unwrap_or_default();
+            for ((_, row), (_, summary)) in imp.page_rows.borrow().iter().zip(&summaries) {
+                row.set_subtitle(summary);
             }
         }
-        imp.summary.set_label(&if n > 0 {
-            fill(
-                &tr_n(
-                    "{n} change",
-                    "{n} changes",
-                    u64::try_from(n).unwrap_or(u64::MAX),
-                ),
-                &[("n", &n.to_string())],
-            )
-        } else {
-            tr("No change")
-        });
+        imp.summary.set_label(&gsm::changes_text(n));
         imp.save_button.set_sensitive(n > 0 && !imp.read_only.get());
         imp.cancel_button.set_sensitive(n > 0);
         // « close-attempt » (confirmation) is only emitted if `can-close` is false.
@@ -1668,9 +1422,7 @@ impl SecurityDialog {
 
     fn forget(&self) {
         let imp = self.imp();
-        if let Some(context) = imp.context.borrow().as_ref() {
-            *context.draft.borrow_mut() = Draft::default();
-        }
+        imp.session.borrow_mut().discard();
         imp.navigation.pop_to_tag("accueil");
         imp.pages.borrow_mut().clear();
         self.changed();
@@ -1681,43 +1433,23 @@ impl SecurityDialog {
         let Some(context) = imp.context.borrow().clone() else {
             return;
         };
-        if context.draft.borrow().is_empty() || imp.read_only.get() {
+        let Some(step) = context.read(|m| m.save_step(imp.read_only.get())).flatten() else {
             return;
-        }
-        let draft = context.draft.borrow().clone();
+        };
         imp.save_button.set_sensitive(false);
         let connection = imp.connection.get().expect("set by new").clone();
         let dn = imp.gpo.get().expect("set by new").0.clone();
-        let domain = imp
-            .source
-            .borrow()
-            .as_ref()
-            .map(|s| s.profile().domain.clone())
-            .unwrap_or_default();
+        let domain = self.domain();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let prepared = gio::spawn_blocking(move || {
-                sp::prepare_security(
-                    &connection,
-                    &dn,
-                    Arc::new(move |inf: &Inf| draft.apply(inf)),
-                    true,
-                    Arc::new(AppCatalog),
-                )
-            })
-            .await;
+            let prepared = gio::spawn_blocking(move || step.run(&connection, &dn)).await;
             let Some(dialog) = weak.upgrade() else { return };
             dialog.changed();
             let changeset = match prepared {
                 Ok(Ok(c)) => c,
                 Ok(Err(error)) => {
                     let (message, detail) = gpo_error_message(&error, &domain);
-                    writes::show_error(
-                        &dialog,
-                        &tr("Security settings not saved"),
-                        &message,
-                        &detail,
-                    );
+                    writes::show_error(&dialog, &gsm::not_saved_title(), &message, &detail);
                     return;
                 }
                 Err(_) => return,
@@ -1744,9 +1476,7 @@ impl SecurityDialog {
         }
         let imp = self.imp();
         let when_done = imp.when_done.take();
-        if let Some(context) = imp.context.borrow().as_ref() {
-            *context.draft.borrow_mut() = Draft::default();
-        }
+        imp.session.borrow_mut().discard();
         self.force_close();
         if let Some(when_done) = when_done {
             when_done(report);
@@ -1755,12 +1485,10 @@ impl SecurityDialog {
 
     /// Closing asked with unsaved changes: confirm (`closing`).
     fn close_attempt(&self) {
-        let alert = adw::AlertDialog::new(
-            Some(&tr("Discard the changes?")),
-            Some(&tr("The changed settings have not been saved to the GPO.")),
-        );
-        alert.add_response("rester", &tr("Stay"));
-        alert.add_response("abandonner", &tr("Discard"));
+        let question = gsm::discard_question();
+        let alert = adw::AlertDialog::new(Some(&question.heading), Some(&question.body));
+        alert.add_response("rester", &question.stay);
+        alert.add_response("abandonner", &question.discard);
         alert.set_response_appearance("abandonner", adw::ResponseAppearance::Destructive);
         alert.set_default_response(Some("rester"));
         alert.set_close_response("rester");
@@ -1789,20 +1517,16 @@ impl SecurityDialog {
 
 // --- Section of the GPO editor (gpo_editor) ----------------------------------------------------
 
-pub const SECTION: &str = "secu";
-
-fn inf_file() -> ContentFile {
-    ContentFile::new(Part::Computer, &sp::PATH.replace('/', "\\"))
-}
+pub use crate::gpo_security_model::SECTION;
 
 #[derive(Debug, Default)]
 struct SectionState {
     editor: glib::WeakRef<GpoEditor>,
+    /// The GPO from its reading to the draft given to the editor (`gpo_security_model`).
+    session: Rc<RefCell<SecuritySession>>,
     context: Option<Rc<SecurityContext>>,
-    content: Option<Vec<u8>>,
     holders: HashMap<&'static str, adw::Bin>,
     error: String,
-    generation: u64,
 }
 
 /// « Security Settings » under Computer Configuration › Policies › Windows Settings: the four
@@ -1838,16 +1562,16 @@ impl SecuritySection {
 
     fn page_content(&self, key: &str) -> gtk::Widget {
         let state = self.state.borrow();
-        if let (Some(context), Some(page)) = (&state.context, page_of_key(key)) {
+        if let (Some(context), Some(page)) = (&state.context, gsm::page_of_key(key)) {
             return page_of(context, page).upcast();
         }
         let status = adw::StatusPage::builder()
             .icon_name("security-high-symbolic")
             .build();
         if state.error.is_empty() {
-            status.set_title(&tr("Reading the GPO on the PDC emulator…"));
+            status.set_title(&gsm::reading_text());
         } else {
-            status.set_title(&tr("Security settings unreadable"));
+            status.set_title(&gsm::unreadable_title());
             status.set_description(Some(&escape(&state.error)));
         }
         status.upcast()
@@ -1860,19 +1584,17 @@ impl Section for SecuritySection {
     }
 
     fn files(&self) -> Vec<ContentFile> {
-        vec![inf_file()]
+        SecuritySession::files()
     }
 
     fn load(&self, editor: &GpoEditor, contents: &HashMap<ContentFile, Option<Vec<u8>>>) {
-        let content = contents.get(&inf_file()).cloned().flatten();
-        let generation = {
+        let (session, step) = {
             let mut state = self.state.borrow_mut();
             state.editor.set(Some(editor));
-            state.content.clone_from(&content);
             state.context = None;
             state.error.clear();
-            state.generation += 1;
-            state.generation
+            let step = state.session.borrow_mut().load(contents);
+            (state.session.clone(), step)
         };
         self.fill();
         let Some(context) = editor.context() else {
@@ -1886,70 +1608,46 @@ impl Section for SecuritySection {
         let domain = context.profile.domain.clone();
         let me = self.me.clone();
         glib::spawn_future_local(async move {
-            let read =
-                gio::spawn_blocking(move || read_named(&connection, &dn, Some(content))).await;
+            let read = gio::spawn_blocking(move || step.run(&connection, &dn)).await;
             let Some(section) = me.upgrade() else { return };
-            if section.state.borrow().generation != generation {
+            let Ok(outcome) = read else { return };
+            if !session.borrow_mut().loaded(outcome) {
                 return;
             }
-            match read {
-                Ok(Ok((security, names))) => {
-                    let editor = section.state.borrow().editor.clone();
-                    let context = SecurityContext::new(
-                        source,
-                        security,
-                        names,
-                        Box::new(move || {
-                            if let Some(editor) = editor.upgrade() {
-                                editor.changed();
-                            }
-                        }),
-                    );
-                    section.state.borrow_mut().context = Some(context);
-                }
-                Ok(Err(error)) => {
-                    section.state.borrow_mut().error = gpo_error_message(&error, &domain).0;
-                }
-                Err(_) => return,
+            let ready = matches!(session.borrow().state(), SessionState::Ready(_));
+            if ready {
+                let editor = section.state.borrow().editor.clone();
+                let context = SecurityContext::new(
+                    source,
+                    session.clone(),
+                    Box::new(move || {
+                        if let Some(editor) = editor.upgrade() {
+                            editor.changed();
+                        }
+                    }),
+                );
+                section.state.borrow_mut().context = Some(context);
+            } else {
+                let message = session
+                    .borrow()
+                    .error()
+                    .map(|error| gpo_error_message(error, &domain).0)
+                    .unwrap_or_default();
+                section.state.borrow_mut().error = message;
             }
             section.fill();
         });
     }
 
     fn nodes(&self, part: Part) -> Vec<(Anchor, Vec<EditorNode>)> {
-        if part != Part::Computer {
-            return Vec::new();
-        }
-        let page = |p: SecurityPage, icon: &'static str| {
-            EditorNode::new(format!("secu:{}", page_key(p)), p.title())
-                .section(SECTION)
-                .icon(icon)
-                .data(NodeData::Security(page_key(p).to_owned()))
-        };
-        let accounts = EditorNode::new("secu:comptes", tr("Account Policies")).children(vec![
-            page(SecurityPage::Password, "dialog-password-symbolic"),
-            page(SecurityPage::Lockout, "system-lock-screen-symbolic"),
-        ]);
-        let local = EditorNode::new("secu:locales", tr("Local Policies"))
-            .children(vec![page(SecurityPage::Rights, "emblem-system-symbolic")]);
-        let root = EditorNode::new("secu:ordinateur", tr("Security Settings"))
-            .icon("security-high-symbolic")
-            .children(vec![
-                accounts,
-                local,
-                page(SecurityPage::Groups, "system-users-symbolic"),
-            ]);
-        vec![(Anchor::WindowsSettings, vec![root])]
+        SecuritySession::nodes(part)
     }
 
     fn page(&self, _editor: &GpoEditor, node: &EditorNode) -> gtk::Widget {
-        let NodeData::Security(key) = &node.data else {
+        let Some(page) = SecuritySession::node_page(node) else {
             return adw::Bin::new().upcast();
         };
-        let Some(page) = page_of_key(key) else {
-            return adw::Bin::new().upcast();
-        };
-        let k = page_key(page);
+        let k = gsm::page_key(page);
         let existing = self.state.borrow().holders.get(k).cloned();
         if let Some(holder) = existing {
             return holder.upcast();
@@ -1961,56 +1659,13 @@ impl Section for SecuritySection {
     }
 
     fn modifications(&self) -> Vec<Modification> {
-        let Some(context) = self.state.borrow().context.clone() else {
-            return Vec::new();
-        };
-        let draft = context.draft.borrow().clone();
-        if draft.is_empty() {
-            return Vec::new();
-        }
-        let after = draft
-            .apply(&context.security.inf)
-            .unwrap_or_else(|_| context.security.inf.clone());
-        let lines = gsv::preview_lines(&draft, &after, Some(&context.names.borrow()));
-        let empty = after.is_empty();
-        let replay = draft.clone();
-        vec![Modification {
-            file: inf_file(),
-            modify: Arc::new(move |current: Option<&[u8]>| {
-                let read = match current {
-                    Some(bytes) if !bytes.is_empty() => {
-                        Inf::read(bytes).map_err(|e| GpoError::Invalid(e.to_string()))?
-                    }
-                    _ => Inf::new_gpmc(),
-                };
-                let inf = replay
-                    .apply(&read)
-                    .map_err(|p| GpoError::Security(vec![p]))?;
-                let problems = sp::problems(&inf);
-                if !problems.is_empty() {
-                    return Err(GpoError::Security(problems));
-                }
-                if current.is_none() && inf.is_empty() {
-                    return Ok(None);
-                }
-                inf.write()
-                    .map(Some)
-                    .map_err(|e| GpoError::Invalid(e.to_string()))
-            }),
-            extension: (!empty).then(sp::extension),
-            lines,
-            remove_extensions: if empty {
-                vec![sp::extension()]
-            } else {
-                Vec::new()
-            },
-        }]
+        let session = self.state.borrow().session.clone();
+        session.borrow().modifications()
     }
 
     fn discard(&self) {
-        if let Some(context) = self.state.borrow().context.clone() {
-            *context.draft.borrow_mut() = Draft::default();
-        }
+        let session = self.state.borrow().session.clone();
+        session.borrow_mut().discard();
         self.fill();
     }
 }

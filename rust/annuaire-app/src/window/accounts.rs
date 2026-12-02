@@ -6,19 +6,18 @@
 //! to the table (Delete, F2), the drag and drop of rows on a node of the tree (move). An action
 //! on a selection first reads the state of the objects on the write connection (off the
 //! interface thread), builds one changeset and gives it to `writes::propose`: preview, then
-//! all or nothing.
+//! all or nothing. What the selection allows and what each action builds from the objects read
+//! is decided by `annuaire_views::account_actions`.
 
 use std::rc::Rc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use annuaire_core::actions::{self, ActionError, ReadObject};
-use annuaire_core::changes::{Changeset, parent_dn};
-use annuaire_core::model::Kind;
+use annuaire_core::actions::ReadObject;
+use annuaire_views::account_actions::{self as aa, Built, DeleteConfirmation, SelectionActions};
 use gtk::{gdk, gio, glib};
 
 use super::Window;
-use crate::account_views as av;
 use crate::accounts::{
     ComputerDialog, ContactDialog, GroupDialog, MoveDialog, OuDialog, PasswordDialog, RenameDialog,
     UserDialog,
@@ -55,7 +54,7 @@ const CREATION: [&str; 7] = [
 ];
 
 /// What builds the changeset from the objects read.
-type Build = Box<dyn FnOnce(&Window, Vec<ReadObject>) -> Option<Result<Changeset, ActionError>>>;
+type Build = Box<dyn FnOnce(&Window, Vec<ReadObject>) -> Built>;
 
 impl Window {
     /// Once, at the construction of the window (`installer`).
@@ -139,15 +138,15 @@ impl Window {
             Vec::new()
         };
         let kinds: Vec<String> = rows.iter().map(|r| r.kind.clone()).collect();
-        let accounts = av::accounts_only(&kinds);
+        let actions = SelectionActions::of(&kinds, writable);
         let allowed = |name: &str| match name {
-            "activer" | "desactiver" => accounts,
-            "deverrouiller" => !kinds.is_empty() && kinds.iter().all(|k| k == Kind::User.name()),
-            "mot-de-passe" => rows.len() == 1 && accounts,
-            "reinitialiser-compte" => av::computers_only(&kinds),
-            "deplacer" | "supprimer" | "modifier-en-masse" => !rows.is_empty(),
-            "renommer" => rows.len() == 1,
-            "proteger" | "deproteger" => av::can_protect(&kinds),
+            "activer" | "desactiver" => actions.enable,
+            "deverrouiller" => actions.unlock,
+            "mot-de-passe" => actions.password,
+            "reinitialiser-compte" => actions.reset_computers,
+            "deplacer" | "supprimer" | "modifier-en-masse" => actions.any,
+            "renommer" => actions.rename,
+            "proteger" | "deproteger" => actions.protect,
             _ => false,
         };
         for name in ON_SELECTION {
@@ -239,7 +238,7 @@ impl Window {
                 window.read_then(
                     dns,
                     false,
-                    Box::new(move |_, objects| Some(actions::move_to(&objects, &target))),
+                    Box::new(move |_, objects| aa::move_to(&objects, &target)),
                 );
             });
             true
@@ -275,14 +274,9 @@ impl Window {
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
             let connection = context.connection.clone();
-            let read = gio::spawn_blocking(move || {
-                if descriptors {
-                    actions::read_descriptors(&connection, &dns)
-                } else {
-                    actions::read_objects(&connection, &dns, &actions::STATE_ATTRIBUTES)
-                }
-            })
-            .await;
+            let read =
+                gio::spawn_blocking(move || aa::read_for_action(&connection, &dns, descriptors))
+                    .await;
             let Some(window) = weak.upgrade() else { return };
             let objects = match read {
                 Ok(Ok(objects)) => objects,
@@ -290,7 +284,7 @@ impl Window {
                     let problem = errors::failure_problem(&failure, &context.profile.domain);
                     writes::show_error(
                         &window,
-                        &tr("Action not possible"),
+                        &aa::not_possible_title(),
                         &problem.message,
                         &problem.detail,
                     );
@@ -299,16 +293,14 @@ impl Window {
                 Err(_) => return,
             };
             match build(&window, objects) {
-                None => {}
-                Some(Ok(changeset)) => {
+                Built::Nothing => {}
+                Built::NothingToDo(text) => window.nothing_to_do(&text),
+                Built::Changeset(changeset) => {
                     writes::propose(&window, changeset, Options::default());
                 }
-                Some(Err(error)) => writes::show_error(
-                    &window,
-                    &tr("Action not possible"),
-                    &av::action_error(&error),
-                    "",
-                ),
+                Built::Refused(text) => {
+                    writes::show_error(&window, &aa::not_possible_title(), &text, "");
+                }
             }
         });
     }
@@ -318,7 +310,7 @@ impl Window {
     }
 
     fn nothing_to_do(&self, text: &str) {
-        writes::show_error(self, &tr("Nothing to do"), text, "");
+        writes::show_error(self, &aa::nothing_to_do_title(), text, "");
     }
 
     // --- Import, export, changes in bulk (J9.8, J9.9) -----------------------------------------
@@ -341,6 +333,24 @@ impl Window {
         self.selected_dns()
     }
 
+    /// The rows of the table whose DN is in `dns` selected, the others not; how many were
+    /// found (trials).
+    pub(crate) fn trial_select_dns(&self, dns: &[String]) -> usize {
+        let selection = &self.imp().selection;
+        selection.unselect_all();
+        let mut found = 0;
+        for i in 0..selection.n_items() {
+            let Some(row) = selection.item(i).and_downcast::<Row>() else {
+                continue;
+            };
+            if dns.iter().any(|d| d.eq_ignore_ascii_case(&row.view().dn)) {
+                selection.select_item(i, false);
+                found += 1;
+            }
+        }
+        found
+    }
+
     fn import_csv(&self) {
         if let Some(parent) = self.container() {
             crate::bulk::ImportDialog::new(&parent).present(Some(self));
@@ -350,7 +360,7 @@ impl Window {
     fn export_csv(&self) {
         let all = self.table_dns();
         if all.is_empty() {
-            self.nothing_to_do(&tr("The list is empty."));
+            self.nothing_to_do(&aa::empty_list());
             return;
         }
         crate::bulk::ExportDialog::new(all, self.selected_dns()).present(Some(self));
@@ -358,11 +368,9 @@ impl Window {
 
     fn change_in_bulk(&self) {
         let rows = self.selected_rows();
-        let group = match rows.as_slice() {
-            [one] if one.kind == Kind::Group.name() => Some(one.dn.clone()),
-            _ => None,
-        };
-        let dns = rows.into_iter().map(|r| r.dn).collect();
+        let rows: Vec<(String, String)> = rows.into_iter().map(|r| (r.dn, r.kind)).collect();
+        let group = aa::bulk_group(&rows);
+        let dns = rows.into_iter().map(|(dn, _)| dn).collect();
         crate::bulk::ChangeDialog::new(dns, group).present(Some(self));
     }
 
@@ -404,11 +412,7 @@ impl Window {
                 window.read_then(
                     vec![dn.to_owned()],
                     true,
-                    Box::new(move |_, objects| {
-                        objects
-                            .first()
-                            .map(|o| annuaire_core::computers::allow_join(o, &sid))
-                    }),
+                    Box::new(move |_, objects| aa::allow_join(&objects, &sid)),
                 );
             }
         });
@@ -439,7 +443,7 @@ impl Window {
                     let problem = errors::failure_problem(&failure, &context.profile.domain);
                     writes::show_error(
                         &window,
-                        &tr("Action not possible"),
+                        &aa::not_possible_title(),
                         &problem.message,
                         &problem.detail,
                     );
@@ -450,31 +454,7 @@ impl Window {
             window.read_then(
                 dns,
                 false,
-                Box::new(move |_, objects| {
-                    let mut operations = Vec::new();
-                    let mut random = false;
-                    for object in &objects {
-                        match annuaire_core::computers::reset_computer(object, &rule) {
-                            Ok((c, default)) => {
-                                random |= !default;
-                                operations.extend(c.operations);
-                            }
-                            Err(e) => return Some(Err(e)),
-                        }
-                    }
-                    let mut remarks = vec![tr(
-                        "Each computer loses its secure channel with the domain until it is joined again.",
-                    )];
-                    if random {
-                        remarks.push(tr(
-                            "The domain controller would refuse the default password (the name in lower case): its password policy applies to computer accounts. A random password is set instead; the computer must be joined again with an account allowed to join it.",
-                        ));
-                    }
-                    Some(Ok(Changeset {
-                        operations,
-                        remarks,
-                    }))
-                }),
+                Box::new(move |_, objects| aa::reset_computers(&objects, &rule)),
             );
         });
     }
@@ -485,18 +465,7 @@ impl Window {
         self.read_then(
             self.selected_dns(),
             false,
-            Box::new(move |window, objects| {
-                let built = actions::enable(&objects, active);
-                if built.as_ref().is_ok_and(|c| c.operations.is_empty()) {
-                    window.nothing_to_do(&if active {
-                        tr("The selected accounts are already enabled.")
-                    } else {
-                        tr("The selected accounts are already disabled.")
-                    });
-                    return None;
-                }
-                Some(built)
-            }),
+            Box::new(move |_, objects| aa::enable(&objects, active)),
         );
     }
 
@@ -504,14 +473,7 @@ impl Window {
         self.read_then(
             self.selected_dns(),
             false,
-            Box::new(|window, objects| {
-                let built = actions::unlock(&objects);
-                if built.as_ref().is_ok_and(|c| c.operations.is_empty()) {
-                    window.nothing_to_do(&tr("None of the selected accounts is locked out."));
-                    return None;
-                }
-                Some(built)
-            }),
+            Box::new(|_, objects| aa::unlock(&objects)),
         );
     }
 
@@ -526,7 +488,7 @@ impl Window {
                 if let Some(object) = objects.into_iter().next() {
                     PasswordDialog::new(object, &name).present(Some(window));
                 }
-                None
+                Built::Nothing
             }),
         );
     }
@@ -542,7 +504,7 @@ impl Window {
                 if !objects.is_empty() {
                     MoveDialog::new(source, objects).present(Some(window));
                 }
-                None
+                Built::Nothing
             }),
         );
     }
@@ -550,8 +512,7 @@ impl Window {
     fn rename_selection(&self) {
         let rows = self.selected_rows();
         let [row] = rows.as_slice() else { return };
-        let account = [Kind::User.name(), Kind::Computer.name(), Kind::Group.name()]
-            .contains(&row.kind.as_str());
+        let account = aa::renamed_as_account(&row.kind);
         self.read_then(
             vec![row.dn.clone()],
             false,
@@ -559,7 +520,7 @@ impl Window {
                 if let Some(object) = objects.into_iter().next() {
                     RenameDialog::new(object, account).present(Some(window));
                 }
-                None
+                Built::Nothing
             }),
         );
     }
@@ -570,8 +531,8 @@ impl Window {
             return;
         }
         let names: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
-        let (title, body, expected) = av::delete_confirmation(&names);
-        let alert = adw::AlertDialog::new(Some(&title), Some(&body));
+        let confirmation = DeleteConfirmation::of(&names);
+        let alert = adw::AlertDialog::new(Some(&confirmation.title), Some(&confirmation.body));
         let entry = gtk::Entry::new();
         entry.set_activates_default(true);
         alert.set_extra_child(Some(&entry));
@@ -583,7 +544,7 @@ impl Window {
         alert.set_close_response("annuler");
         let watched = alert.clone();
         entry.connect_changed(move |e| {
-            watched.set_response_enabled("supprimer", e.text().trim() == expected);
+            watched.set_response_enabled("supprimer", confirmation.confirmed(&e.text()));
         });
         let (weak, dns) = (
             self.downgrade(),
@@ -596,7 +557,7 @@ impl Window {
                 window.read_then(
                     dns.clone(),
                     false,
-                    Box::new(|_, objects| Some(actions::delete(&objects))),
+                    Box::new(|_, objects| aa::delete(&objects)),
                 );
             }
         });
@@ -610,40 +571,15 @@ impl Window {
         let Some(dn) = dn.or_else(|| self.selected_dns().into_iter().next()) else {
             return;
         };
-        let parent = parent_dn(&dn).unwrap_or_default();
         self.read_then(
-            vec![dn, parent],
+            aa::protect_targets(&dn),
             true,
-            Box::new(|window, objects| {
-                let [ou, parent] = objects.as_slice() else {
-                    return Some(Err(ActionError::Change(tr(
-                        "The OU or its parent cannot be found.",
-                    ))));
-                };
-                let built = actions::protect(ou, parent);
-                if built.as_ref().is_ok_and(|c| c.operations.is_empty()) {
-                    window.nothing_to_do(&tr("The OU is already protected."));
-                    return None;
-                }
-                Some(built)
-            }),
+            Box::new(|_, objects| aa::protect(&objects)),
         );
     }
 
     fn unprotect(&self) {
         let dns: Vec<String> = self.selected_dns().into_iter().take(1).collect();
-        self.read_then(
-            dns,
-            true,
-            Box::new(|window, objects| {
-                let ou = objects.first()?;
-                let built = actions::unprotect(ou);
-                if built.as_ref().is_ok_and(|c| c.operations.is_empty()) {
-                    window.nothing_to_do(&tr("The OU is not protected."));
-                    return None;
-                }
-                Some(built)
-            }),
-        );
+        self.read_then(dns, true, Box::new(|_, objects| aa::unprotect(&objects)));
     }
 }

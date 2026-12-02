@@ -24,62 +24,20 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use annuaire_codecs::uac::UserAccountControl;
 use annuaire_core::cache::Source;
 use annuaire_core::changes::Report;
 use annuaire_core::model::Object;
-use annuaire_core::source::{Item, Record, name_from_dn};
-use annuaire_core::store::now;
+use annuaire_core::source::{Item, Record};
+use annuaire_views::sheet_model as sm;
 use gtk::{gio, glib};
 
-use crate::countries::{self, Country};
 use crate::errors;
 use crate::feed::Feed;
-use crate::i18n::{fill, tr, tr_n};
+use crate::i18n::tr;
 use crate::members::MembersDialog;
 use crate::objects::Element;
-use crate::sheet_views::{self as sv, Draft, ElementView};
-use crate::views;
+use crate::sheet_views::{self as sv, ElementView};
 use crate::writes::{self, Options};
-
-/// Read for the sheet besides the attributes of the model (`ATTRIBUTS_DETAIL`).
-pub const DETAIL_ATTRIBUTES: [&str; 30] = [
-    // identity and contact (user)
-    "initials",
-    "physicalDeliveryOfficeName",
-    "telephoneNumber",
-    "mobile",
-    "wWWHomePage",
-    "streetAddress",
-    "postalCode",
-    "l",
-    "st",
-    "c",
-    "co",
-    "countryCode",
-    "title",
-    "department",
-    "company",
-    "manager",
-    // profile
-    "profilePath",
-    "scriptPath",
-    "homeDirectory",
-    "homeDrive",
-    // group, computer
-    "info",
-    "managedBy",
-    "location",
-    "operatingSystemServicePack",
-    // user: effective password policy (constructed attribute, ADR 0014 § 6)
-    "msDS-ResultantPSO",
-    // account tabs (J9.3)
-    "logonHours",
-    "userWorkstations",
-    "servicePrincipalName",
-    "msDS-AllowedToDelegateTo",
-    "msDS-AllowedToActOnBehalfOfOtherIdentity",
-];
 
 /// `widget` and every widget under it (trials).
 pub fn all_under(widget: &gtk::Widget) -> Vec<gtk::Widget> {
@@ -125,8 +83,6 @@ mod imp {
 
     use adw::subclass::prelude::*;
     use annuaire_core::cache::Source;
-    use annuaire_core::model::DomainPolicy;
-    use annuaire_core::source::Record;
     use gtk::glib;
     use gtk::prelude::*;
 
@@ -296,36 +252,25 @@ mod imp {
         pub home_folder_button: TemplateChild<gtk::Button>,
         pub source: OnceCell<Arc<dyn Source>>,
         pub dn: OnceCell<String>,
-        pub record: RefCell<Option<Record>>,
-        pub policy: Cell<Option<DomainPolicy>>,
+        /// What the sheet keeps and decides, without widgets (`sheet_model`).
+        pub model: RefCell<annuaire_views::sheet_model::SheetModel>,
+        /// The groups the secret tabs show (J9.4).
+        pub secret_widgets: RefCell<super::secrets::SecretWidgets>,
         /// Value row of the last valid day, in place of the entry (`_expiration_lecture`).
         pub expiration: OnceCell<adw::ActionRow>,
         pub activity_rows: RefCell<Vec<adw::ActionRow>>,
         pub members: RefCell<Option<Rc<Feed>>>,
         pub directs: OnceCell<gtk::gio::ListStore>,
         pub recursive: OnceCell<gtk::gio::ListStore>,
-        /// Readings started before a « Read again »: their results are dropped.
-        pub generation: Cell<u64>,
-        pub read_only: Cell<bool>,
-        pub draft: RefCell<crate::sheet_views::Draft>,
         /// The sheet is being filled: the signals of the rows are not inputs.
         pub filling: Cell<bool>,
-        /// Attributes whose input is refused beforehand: « Apply » waits.
-        pub invalid: RefCell<Vec<String>>,
         pub entries: RefCell<Vec<adw::EntryRow>>,
         pub options: RefCell<Vec<(u32, adw::SwitchRow)>>,
-        /// One entry per row of the list of countries: none, then the ISO list (preceded by the
-        /// value read if it is not in it).
-        pub countries: RefCell<Vec<Option<crate::countries::Country>>>,
         /// Last row changed: the focus goes back there when the sheet is read again (J2.9).
         pub last_row: glib::WeakRef<gtk::Widget>,
         pub refocus: Cell<bool>,
         /// Preview of the last « Apply » (trials).
         pub preview: glib::WeakRef<crate::writes::PreviewDialog>,
-        /// What the account tabs read (J9.3).
-        pub tabs: RefCell<super::tabs::Tabs>,
-        /// The secrets of a computer (J9.4): read on demand, kept while the sheet is open.
-        pub secrets: RefCell<super::secrets::Secrets>,
     }
 
     impl std::fmt::Debug for Sheet {
@@ -461,7 +406,7 @@ impl Sheet {
         let sheet: Self = glib::Object::new();
         let imp = sheet.imp();
         let read_only = source.profile().read_only;
-        imp.read_only.set(read_only);
+        *imp.model.borrow_mut() = sm::SheetModel::new(dn, read_only);
         let _ = imp.source.set(source);
         let _ = imp.dn.set(dn.to_owned());
         sheet.setup(read_only);
@@ -517,12 +462,12 @@ impl Sheet {
             Rc::new(move || {
                 for_edits
                     .upgrade()
-                    .map(|s| s.imp().draft.borrow().edits.clone())
+                    .map(|s| s.imp().model.borrow().draft.edits.clone())
                     .unwrap_or_default()
             }),
             Rc::new(move |edit| {
                 let sheet = for_keep.upgrade()?;
-                let kept = sheet.imp().draft.borrow_mut().edit(edit);
+                let kept = sheet.imp().model.borrow_mut().draft.edit(edit);
                 match kept {
                     Ok(()) => {
                         sheet.update_bar();
@@ -535,8 +480,7 @@ impl Sheet {
         imp.security_page.configure(self.source(), &self.dn());
         self.bind_rows();
         if read_only {
-            imp.banner
-                .set_title(&tr("Read-only profile: the properties cannot be modified."));
+            imp.banner.set_title(&sm::read_only_banner());
             imp.banner.set_revealed(true);
         }
     }
@@ -546,7 +490,7 @@ impl Sheet {
     /// are greyed out.
     fn bind_rows(&self) {
         let imp = self.imp();
-        let read_only = imp.read_only.get();
+        let read_only = imp.model.borrow().read_only;
         for widget in descendants(imp.pages.upcast_ref()) {
             let name = widget.widget_name().to_string();
             if let Some(entry) = widget.downcast_ref::<adw::EntryRow>()
@@ -604,23 +548,15 @@ impl Sheet {
             let (Some(sheet), Ok(Ok(policy))) = (weak.upgrade(), read) else {
                 return; // the state « locked out » will not be shown
             };
-            sheet.imp().policy.set(Some(policy));
-            let object = sheet.object();
-            if let Some(account) = object.as_ref().and_then(Object::account) {
-                sheet.imp().state_row.set_subtitle(&sv::account_state(
-                    account,
-                    Some(&policy),
-                    now(),
-                ));
+            let state = sheet.imp().model.borrow_mut().policy_read(policy);
+            if let Some(state) = state {
+                sheet.imp().state_row.set_subtitle(&state);
             }
         });
     }
 
     fn object(&self) -> Option<Object> {
-        match self.imp().record.borrow().as_ref().map(|r| &r.item) {
-            Some(Item::Object(object)) => Some((**object).clone()),
-            _ => None,
-        }
+        self.imp().model.borrow().object()
     }
 
     /// Reads the object from the source and shows it; the rest follows (`charger`).
@@ -631,26 +567,21 @@ impl Sheet {
         // and the focus with it; `show_record` gives it back.
         imp.refocus
             .set(imp.state.visible_child_name().as_deref() == Some("fiche"));
-        let generation = imp.generation.get() + 1;
-        imp.generation.set(generation);
+        let generation = imp.model.borrow_mut().begin_load();
         imp.state.set_visible_child_name("chargement");
         let (source, dn, weak) = (self.source(), self.dn(), self.downgrade());
         glib::spawn_future_local(async move {
             let asked = dn.clone();
-            let read = gio::spawn_blocking(move || source.record(&asked, &DETAIL_ATTRIBUTES)).await;
+            let read = gio::spawn_blocking(move || sm::read_record(source.as_ref(), &asked)).await;
             let Some(sheet) = weak.upgrade() else { return };
-            if sheet.imp().generation.get() != generation {
+            if !sheet.imp().model.borrow().is_current(generation) {
                 return;
             }
+            let Ok(read) = read else { return };
             let domain = sheet.source().profile().domain.clone();
-            match read {
-                Ok(Ok(Some(record))) => sheet.show_record(record),
-                Ok(Ok(None)) => sheet.failed(&tr("This object no longer exists."), &dn),
-                Ok(Err(failure)) => {
-                    let problem = errors::failure_problem(&failure, &domain);
-                    sheet.failed(&problem.message, &problem.detail);
-                }
-                Err(_) => {}
+            match sm::loaded(read, &domain, &dn) {
+                sm::Loaded::Record(record) => sheet.show_record(*record),
+                sm::Loaded::Failed { title, detail } => sheet.failed(&title, &detail),
             }
         });
     }
@@ -669,41 +600,33 @@ impl Sheet {
     }
 
     /// Groups of rows shown for the type of the object (`_groupes_visibles`).
-    fn visible_groups(&self, object: &Object) -> Vec<gtk::Widget> {
+    fn visible_groups(&self, sections: &sm::Sections) -> Vec<gtk::Widget> {
         let imp = self.imp();
-        let user = matches!(object, Object::User { .. });
-        let account = object.account().is_some();
-        let group = matches!(object, Object::Group { .. });
-        // A contact (J9.2) has the identity, the address and the organization of a user.
-        let person = user || matches!(object, Object::Contact { .. });
         let groups: [(&adw::PreferencesGroup, bool); 11] = [
-            (&imp.restrictions_group, user),
-            (&imp.identity_group, person),
-            (&imp.contact_group, person),
-            (&imp.organization_group, person),
-            (&imp.group_group, group),
-            (
-                &imp.computer_group,
-                matches!(object, Object::Computer { .. }),
-            ),
-            (&imp.profile_group, user),
-            (&imp.logon_group, account),
-            (&imp.state_group, account),
-            (&imp.options_group, account),
-            (&imp.expiration_group, account),
+            (&imp.restrictions_group, sections.restrictions),
+            (&imp.identity_group, sections.identity),
+            (&imp.contact_group, sections.contact),
+            (&imp.organization_group, sections.organization),
+            (&imp.group_group, sections.group),
+            (&imp.computer_group, sections.computer),
+            (&imp.profile_group, sections.profile),
+            (&imp.logon_group, sections.logon),
+            (&imp.state_group, sections.state),
+            (&imp.options_group, sections.options),
+            (&imp.expiration_group, sections.expiration),
         ];
         for (widget, visible) in groups {
             widget.set_visible(visible);
         }
-        imp.account_page.set_visible(account);
-        imp.change_password_switch.set_visible(user);
-        imp.members_page.set_visible(group);
-        imp.groups_page.set_visible(account || group);
-        imp.policy_page.set_visible(account);
-        let computer = matches!(object, Object::Computer { .. });
-        imp.laps_page.set_visible(computer);
-        imp.bitlocker_page.set_visible(computer);
-        imp.principal_group.set_visible(account);
+        imp.account_page.set_visible(sections.account_tab);
+        imp.change_password_switch
+            .set_visible(sections.change_password);
+        imp.members_page.set_visible(sections.members_tab);
+        imp.groups_page.set_visible(sections.groups_tab);
+        imp.policy_page.set_visible(sections.policy_tab);
+        imp.laps_page.set_visible(sections.laps_tab);
+        imp.bitlocker_page.set_visible(sections.bitlocker_tab);
+        imp.principal_group.set_visible(sections.principal);
         let mut visible: Vec<gtk::Widget> = vec![
             imp.header.clone().upcast(),
             imp.directory_group.clone().upcast(),
@@ -744,27 +667,17 @@ impl Sheet {
             return;
         };
         let object = (**object).clone();
-        let common = object.common();
-        let dn = common.dn.clone();
-        self.set_title(if common.name.is_empty() {
-            &dn
-        } else {
-            &common.name
-        });
         imp.filling.set(true);
-        let mut origin: Vec<(String, String)> = Vec::new();
         imp.entries.borrow_mut().clear();
-        for group in self.visible_groups(&object) {
+        // The rows of the groups shown, in their order: the entries are the inputs of the
+        // draft, the others show a value.
+        let mut rows: Vec<adw::ActionRow> = Vec::new();
+        for group in self.visible_groups(&sm::Sections::of(&object)) {
             for widget in descendants(&group) {
                 let name = widget.widget_name();
                 if let Some(entry) = widget.downcast_ref::<adw::EntryRow>()
                     && sv::editable(&name)
                 {
-                    let text = record.text(&name);
-                    entry.set_text(&text);
-                    entry.remove_css_class("error");
-                    entry.set_tooltip_text(None);
-                    origin.push((name.to_string(), text));
                     imp.entries.borrow_mut().push(entry.clone());
                     continue;
                 }
@@ -774,75 +687,54 @@ impl Sheet {
                 if widget.is::<adw::ComboRow>() || name.is_empty() || name.starts_with("uac:") {
                     continue;
                 }
-                let text = record.text(&name);
-                row.set_subtitle(
-                    if text.is_empty() {
-                        "—".to_owned()
-                    } else {
-                        glib::markup_escape_text(&text).to_string()
-                    }
-                    .as_str(),
-                );
+                rows.push(row.clone());
             }
         }
-        imp.location_row.set_subtitle(&sv::location(&dn));
-        imp.dn_row.set_subtitle(&glib::markup_escape_text(&dn));
-        imp.created_row.set_subtitle(&sv::date_text(common.created));
-        imp.modified_row
-            .set_subtitle(&sv::date_text(common.modified));
-        imp.sheet_title.set_title(
-            if common.name.is_empty() {
-                name_from_dn(&dn)
-            } else {
-                common.name.clone()
-            }
-            .as_str(),
-        );
-        let row = views::row_from_item(&record.item);
-        imp.sheet_title.set_subtitle(&row.kind_label);
-        let manager = record.text("manager");
-        imp.manager_row.set_subtitle(&if manager.is_empty() {
-            "—".to_owned()
-        } else {
-            glib::markup_escape_text(&sv::readable_path(&manager)).to_string()
-        });
-        if let Object::Group { group_type, .. } = &object {
-            imp.category_row
-                .set_subtitle(&sv::category_label(group_type.as_ref()));
-            imp.scope_row
-                .set_subtitle(&sv::scope_label(group_type.as_ref()));
+        let fields: Vec<String> = imp
+            .entries
+            .borrow()
+            .iter()
+            .map(|e| e.widget_name().to_string())
+            .collect();
+        let shown = imp.model.borrow_mut().show(record.clone(), &fields);
+        let Ok(shown) = shown else {
+            return; // an object: `SheetModel::show` only refuses an unreadable entry
+        };
+        self.set_title(&shown.title);
+        let entries = imp.entries.borrow().clone();
+        for entry in &entries {
+            entry.set_text(&record.text(&entry.widget_name()));
+            entry.remove_css_class("error");
+            entry.set_tooltip_text(None);
         }
-        let user = matches!(object, Object::User { .. });
-        let person = user || matches!(object, Object::Contact { .. });
-        if person && !imp.read_only.get() {
-            for attribute in countries::ATTRIBUTES {
-                origin.push((attribute.to_owned(), record.text(attribute)));
-            }
-            self.show_countries(&origin);
+        for row in rows {
+            let text = record.text(&row.widget_name());
+            row.set_subtitle(&glib::markup_escape_text(&sm::value_or_dash(&text)));
         }
-        imp.pso_row.set_visible(user);
-        if user {
-            let resultant = record.text("msDS-ResultantPSO");
-            imp.pso_row
-                .set_subtitle(&glib::markup_escape_text(&sv::resultant_policy(
-                    (!resultant.is_empty()).then_some(resultant.as_str()),
-                )));
+        imp.location_row.set_subtitle(&shown.location);
+        imp.dn_row
+            .set_subtitle(&glib::markup_escape_text(&shown.dn));
+        imp.created_row.set_subtitle(&shown.created);
+        imp.modified_row.set_subtitle(&shown.modified);
+        imp.sheet_title.set_title(&shown.heading);
+        imp.sheet_title.set_subtitle(&shown.kind);
+        imp.manager_row
+            .set_subtitle(&glib::markup_escape_text(&shown.manager));
+        if let Some((category, scope)) = &shown.group {
+            imp.category_row.set_subtitle(category);
+            imp.scope_row.set_subtitle(scope);
         }
-        if let Some(account) = object.account() {
-            origin.push((
-                "userAccountControl".to_owned(),
-                UserAccountControl(account.uac).encode().to_string(),
-            ));
-            origin.push(("accountExpires".to_owned(), record.text("accountExpires")));
-            origin.push(("pwdLastSet".to_owned(), record.text("pwdLastSet")));
+        if let Some(choices) = &shown.countries {
+            self.show_countries(choices);
         }
-        if object.account().is_some() {
-            self.show_account(&object);
+        imp.pso_row.set_visible(shown.resultant_policy.is_some());
+        if let Some(policy) = &shown.resultant_policy {
+            imp.pso_row.set_subtitle(&glib::markup_escape_text(policy));
         }
-        *imp.draft.borrow_mut() = Draft::new(origin);
-        self.tabs_show(&record, &object);
-        *imp.record.borrow_mut() = Some(record);
-        imp.invalid.borrow_mut().clear();
+        if let Some(account) = &shown.account {
+            self.show_account(account);
+        }
+        self.tabs_show(&shown);
         imp.filling.set(false);
         self.update_bar();
         imp.state.set_visible_child_name("fiche");
@@ -858,7 +750,7 @@ impl Sheet {
         }
         imp.policy_view.invalidate();
         if imp.pages.visible_child_name().as_deref() == Some("strategie") {
-            imp.policy_view.load(&dn);
+            imp.policy_view.load(&shown.dn);
         }
         // Read again: the secrets read before are forgotten (J9.4).
         self.secrets_forget();
@@ -869,39 +761,21 @@ impl Sheet {
         }
     }
 
-    fn show_account(&self, object: &Object) {
+    fn show_account(&self, account: &sm::AccountView) {
         let imp = self.imp();
-        let Some(account) = object.account() else {
-            return;
-        };
-        imp.sid_row.set_subtitle(
-            &account
-                .sid
-                .as_ref()
-                .map_or_else(|| "—".to_owned(), ToString::to_string),
-        );
-        let policy = imp.policy.get();
-        imp.state_row
-            .set_subtitle(&sv::account_state(account, policy.as_ref(), now()));
-        imp.password_row
-            .set_subtitle(&if account.must_change_password() {
-                tr("Change required at next logon")
-            } else {
-                sv::nttime_text(account.pwd_last_set)
-            });
+        imp.sid_row.set_subtitle(&account.sid);
+        imp.state_row.set_subtitle(&account.state);
+        imp.password_row.set_subtitle(&account.password);
         for (flag, row) in imp.options.borrow().iter() {
-            row.set_active(UserAccountControl(account.uac).contains(*flag));
+            row.set_active(account.option(*flag));
         }
-        imp.change_password_switch
-            .set_active(account.must_change_password());
-        self.update_change_required(account.uac);
-        let end = sv::end_of_account(account.account_expires);
-        imp.expiration_switch.set_active(end.is_some());
-        imp.expiration_entry.set_text(&sv::day_text(end.as_ref()));
+        imp.change_password_switch.set_active(account.must_change);
+        self.update_change_required(&account.change);
+        imp.expiration_switch.set_active(account.expires);
+        imp.expiration_entry.set_text(&account.expiration_day);
         imp.expiration_entry.remove_css_class("error");
         if let Some(row) = imp.expiration.get() {
-            let day = sv::day_text(end.as_ref());
-            row.set_subtitle(&if day.is_empty() { tr("Never") } else { day });
+            row.set_subtitle(&account.expiration_shown);
         }
     }
 
@@ -909,50 +783,49 @@ impl Sheet {
     fn follow_up(&self, object: &Object) {
         let imp = self.imp();
         let dn = object.common().dn.clone();
-        let generation = imp.generation.get();
-        if object.account().is_some() {
+        let generation = imp.model.borrow().generation();
+        let follow = sm::FollowUp::of(object);
+        if follow.activity {
             for row in imp.activity_rows.take() {
                 imp.activity_row.remove(&row);
             }
-            imp.activity_row
-                .set_subtitle(&tr("Checking each controller…"));
+            imp.activity_row.set_subtitle(&sm::activity_checking());
             imp.activity_spinner.set_visible(true);
             let (source, asked, weak) = (self.source(), dn.clone(), self.downgrade());
             glib::spawn_future_local(async move {
                 let read = gio::spawn_blocking(move || source.activity(&asked, &|| false)).await;
                 let Some(sheet) = weak.upgrade() else { return };
-                if sheet.imp().generation.get() == generation
+                if sheet.imp().model.borrow().is_current(generation)
                     && let Ok(read) = read
                 {
                     sheet.activity_read(read);
                 }
             });
         }
-        let group = matches!(object, Object::Group { .. });
-        if object.account().is_some() || group {
+        if follow.groups {
             if let Some(store) = imp.directs.get() {
                 store.remove_all();
             }
             if let Some(store) = imp.recursive.get() {
                 store.remove_all();
             }
-            imp.primary_group_row.set_title(&tr("Reading…"));
+            imp.primary_group_row.set_title(&sm::reading_text());
             imp.primary_group_row.set_subtitle("");
             let (source, asked, weak) = (self.source(), dn.clone(), self.downgrade());
             glib::spawn_future_local(async move {
                 let read = gio::spawn_blocking(move || source.groups(&asked)).await;
                 let Some(sheet) = weak.upgrade() else { return };
-                if sheet.imp().generation.get() == generation
+                if sheet.imp().model.borrow().is_current(generation)
                     && let Ok(read) = read
                 {
                     sheet.groups_read(read);
                 }
             });
         }
-        if group {
+        if follow.members {
             self.read_members(&dn);
         }
-        if object.account().is_some() {
+        if follow.home_folder {
             self.check_home_folder(generation);
         }
         self.tabs_read(generation, object);
@@ -963,10 +836,9 @@ impl Sheet {
     fn check_home_folder(&self, generation: u64) {
         let imp = self.imp();
         imp.home_folder_row.set_visible(false);
-        let directory = imp.draft.borrow().value("homeDirectory");
-        if imp.read_only.get() || annuaire_core::home_folder::Unc::parse(&directory).is_none() {
+        let Some(directory) = imp.model.borrow().home_folder_to_check() else {
             return;
-        }
+        };
         let Some(context) = writes::context(self) else {
             return;
         };
@@ -977,10 +849,11 @@ impl Sheet {
                     .await;
             let Some(sheet) = weak.upgrade() else { return };
             let imp = sheet.imp();
-            if imp.generation.get() != generation {
+            if !imp.model.borrow().is_current(generation) {
                 return;
             }
-            if let Ok(Ok(Some((unc, annuaire_core::home_folder::Plan::Create(_))))) = planned {
+            let Ok(planned) = planned else { return };
+            if let Some(unc) = sm::home_folder_missing(&planned) {
                 imp.home_folder_row.set_subtitle(&unc);
                 imp.home_folder_row.set_visible(true);
                 imp.home_folder_button.set_sensitive(true);
@@ -996,7 +869,7 @@ impl Sheet {
             return;
         };
         imp.home_folder_button.set_sensitive(false);
-        let directory = imp.draft.borrow().value("homeDirectory");
+        let directory = imp.model.borrow().draft.value("homeDirectory");
         let (connection, dn, weak) = (context.connection.clone(), self.dn(), self.downgrade());
         let domain = context.profile.domain.clone();
         glib::spawn_future_local(async move {
@@ -1006,19 +879,16 @@ impl Sheet {
             let Some(sheet) = weak.upgrade() else { return };
             let Ok(planned) = planned else { return };
             let imp = sheet.imp();
-            match planned {
-                Ok(Some((_, annuaire_core::home_folder::Plan::Create(op)))) => {
+            match sm::home_folder_step(planned, &domain) {
+                sm::HomeFolderStep::Propose(changeset) => {
                     let weak = sheet.downgrade();
                     let preview = writes::propose(
                         &sheet,
-                        annuaire_core::changes::Changeset {
-                            operations: vec![*op],
-                            remarks: Vec::new(),
-                        },
+                        changeset,
                         Options {
                             finished: Some(Box::new(move |report: Option<&Report>| {
                                 if let Some(sheet) = weak.upgrade() {
-                                    let generation = sheet.imp().generation.get();
+                                    let generation = sheet.imp().model.borrow().generation();
                                     if report.is_some() {
                                         sheet.check_home_folder(generation);
                                     } else {
@@ -1031,19 +901,15 @@ impl Sheet {
                     );
                     imp.preview.set(preview.as_ref());
                 }
-                Ok(Some((unc, annuaire_core::home_folder::Plan::Exists { .. }))) => {
+                sm::HomeFolderStep::Exists(notice) => {
                     imp.home_folder_row.set_visible(false);
-                    imp.toasts.add_toast(adw::Toast::new(&fill(
-                        &tr("The home folder “{p}” already exists."),
-                        &[("p", &unc)],
-                    )));
+                    imp.toasts.add_toast(adw::Toast::new(&notice));
                 }
-                Ok(None) => imp.home_folder_row.set_visible(false),
-                Err(error) => {
+                sm::HomeFolderStep::Nothing => imp.home_folder_row.set_visible(false),
+                sm::HomeFolderStep::Failed { title, message } => {
                     imp.home_folder_button.set_sensitive(true);
-                    let message = errors::prepare_message(&error, &domain);
-                    let alert = adw::AlertDialog::new(Some(&tr("Cannot prepare")), Some(&message));
-                    alert.add_response("fermer", &tr("Close"));
+                    let alert = adw::AlertDialog::new(Some(&title), Some(&message));
+                    alert.add_response("fermer", &sm::close_label());
                     alert.present(Some(&sheet));
                 }
             }
@@ -1058,37 +924,16 @@ impl Sheet {
         imp.activity_spinner.set_visible(false);
         let Some(object) = self.object() else { return };
         let domain = self.source().profile().domain.clone();
-        let survey = match read {
-            Ok(survey) => survey,
-            Err(error) => {
-                let message = match error {
-                    annuaire_core::source::SurveyError::Failure(f) => {
-                        errors::failure_problem(&f, &domain).message
-                    }
-                    annuaire_core::source::SurveyError::Search(e) => {
-                        errors::search_problem(&e, &domain).message
-                    }
-                    annuaire_core::source::SurveyError::Cancelled => String::new(),
-                };
-                imp.activity_row.set_subtitle(&fill(
-                    &tr("Check not possible: {message}"),
-                    &[("message", &message)],
-                ));
-                return;
-            }
-        };
-        let mut summary = sv::activity_summary(&survey, &object.common().dn);
-        if !survey.failures.is_empty() {
-            summary = fill(
-                &tr("{resume}, a controller did not respond"),
-                &[("resume", &summary)],
-            );
+        let failed = read.is_err();
+        let view = sm::activity_view(read, &object, &domain);
+        // The message of a failure is shown as is, the summary of a reading as markup.
+        if failed {
+            imp.activity_row.set_subtitle(&view.summary);
+        } else {
+            imp.activity_row
+                .set_subtitle(&glib::markup_escape_text(&view.summary));
         }
-        imp.activity_row
-            .set_subtitle(&glib::markup_escape_text(&summary));
-        let message =
-            |e: &annuaire_core::search::SearchError| errors::search_problem(e, &domain).message;
-        for line in sv::activity_lines(&survey, &object, &message) {
+        for line in view.lines {
             let row = adw::ActionRow::builder()
                 .title(glib::markup_escape_text(&line.title).as_str())
                 .subtitle(&line.text)
@@ -1096,7 +941,7 @@ impl Sheet {
             row.add_css_class("property");
             if line.chosen {
                 let mark = gtk::Image::from_icon_name("object-select-symbolic");
-                mark.set_tooltip_text(Some(&tr("Most recent value")));
+                mark.set_tooltip_text(Some(&sm::most_recent_tooltip()));
                 row.add_suffix(&mark);
             }
             imp.activity_row.add_row(&row);
@@ -1113,53 +958,46 @@ impl Sheet {
     ) {
         let imp = self.imp();
         let domain = self.source().profile().domain.clone();
-        let membership = match read {
-            Ok(m) => m,
-            Err(error) => {
-                imp.primary_group_row
-                    .set_title(&errors::membership_message(&error, &domain));
+        let view = match sm::groups_view(read, &domain) {
+            Ok(view) => view,
+            Err(message) => {
+                imp.primary_group_row.set_title(&message);
                 return;
             }
         };
-        match &membership.primary {
-            Some(primary) => {
-                imp.primary_group_row
-                    .set_title(&glib::markup_escape_text(&name_from_dn(primary)));
-                imp.primary_group_row
-                    .set_subtitle(&glib::markup_escape_text(&sv::location(primary)));
-            }
-            None => {
-                imp.primary_group_row.set_title("—");
-                imp.primary_group_row.set_subtitle("");
-            }
-        }
-        let elements = |dns: &[String]| -> Vec<glib::Object> {
-            let mut views: Vec<ElementView> = dns.iter().map(|d| sv::element_from_dn(d)).collect();
-            sv::sort_elements(&mut views);
+        imp.primary_group_row
+            .set_title(&glib::markup_escape_text(&view.primary_title));
+        imp.primary_group_row
+            .set_subtitle(&glib::markup_escape_text(&view.primary_subtitle));
+        let elements = |views: Vec<ElementView>| -> Vec<glib::Object> {
             views
                 .into_iter()
                 .map(|v| Element::new(v).upcast())
                 .collect()
         };
         if let Some(store) = imp.directs.get() {
-            store.splice(0, 0, &elements(&membership.direct));
+            store.splice(0, 0, &elements(view.direct));
         }
         if let Some(store) = imp.recursive.get() {
-            store.splice(
-                0,
-                0,
-                &elements(membership.recursive.as_deref().unwrap_or_default()),
-            );
+            store.splice(0, 0, &elements(view.recursive));
         }
     }
 
     // --- Members of a group -----------------------------------------------------------
 
+    /// An element of the store for a row of the model.
+    fn member_element(row: &sm::MemberRow) -> glib::Object {
+        let element = Element::new(row.view.clone());
+        element.set_etat(row.state.text());
+        element.upcast()
+    }
+
     fn read_members(&self, dn: &str) {
         let imp = self.imp();
+        imp.model.borrow_mut().members.begin();
         imp.members_store.remove_all();
         imp.members_stack.set_visible_child_name("chargement");
-        imp.members_count.set_label(&tr("Reading members…"));
+        imp.members_count.set_label(&sm::MemberList::reading_text());
         let source = self.source();
         let domain = source.profile().domain.clone();
         let (deliver_to, finish_to) = (self.downgrade(), self.downgrade());
@@ -1169,11 +1007,9 @@ impl Sheet {
                 let Some(sheet) = deliver_to.upgrade() else {
                     return;
                 };
+                let rows = sheet.imp().model.borrow_mut().members.receive(&items);
                 let store = &sheet.imp().members_store;
-                let elements: Vec<glib::Object> = items
-                    .iter()
-                    .map(|i| Element::new(sv::element_from_item(i)).upcast())
-                    .collect();
+                let elements: Vec<glib::Object> = rows.iter().map(Self::member_element).collect();
                 store.splice(store.n_items(), 0, &elements);
                 sheet.imp().members_stack.set_visible_child_name("liste");
             },
@@ -1189,17 +1025,15 @@ impl Sheet {
                     ));
                 }
                 // Shown in the order of `member` as they arrive, then by name.
-                let store = &imp.members_store;
-                let mut elements: Vec<Element> = (0..store.n_items())
-                    .filter_map(|i| store.item(i).and_downcast::<Element>())
+                let sorted: Vec<glib::Object> = imp
+                    .model
+                    .borrow_mut()
+                    .members
+                    .finish()
+                    .iter()
+                    .map(Self::member_element)
                     .collect();
-                elements.sort_by_cached_key(|e| {
-                    (
-                        glib::casefold(&e.view().title),
-                        glib::casefold(&e.view().dn),
-                    )
-                });
-                let sorted: Vec<glib::Object> = elements.into_iter().map(Element::upcast).collect();
+                let store = &imp.members_store;
                 store.splice(0, store.n_items(), &sorted);
                 sheet.count_members();
             },
@@ -1209,13 +1043,13 @@ impl Sheet {
 
     fn count_members(&self) {
         let imp = self.imp();
-        let n = imp.members_store.n_items();
+        let (empty, text) = {
+            let model = imp.model.borrow();
+            (model.members.is_empty(), model.members.count_text())
+        };
         imp.members_stack
-            .set_visible_child_name(if n == 0 { "vide" } else { "liste" });
-        imp.members_count.set_label(&fill(
-            &tr_n("{n} member", "{n} members", u64::from(n)),
-            &[("n", &views::number(u64::from(n)))],
-        ));
+            .set_visible_child_name(if empty { "vide" } else { "liste" });
+        imp.members_count.set_label(&text);
     }
 
     fn member_activated(&self, position: u32) {
@@ -1231,54 +1065,20 @@ impl Sheet {
 
     /// List of the countries: none, the value read if the ISO list does not know it, the list
     /// (`_afficher_pays`).
-    fn show_countries(&self, origin: &[(String, String)]) {
+    fn show_countries(&self, choices: &sm::CountryChoices) {
         let imp = self.imp();
-        let value = |attribute: &str| {
-            origin
-                .iter()
-                .find(|(a, _)| a == attribute)
-                .map_or_else(String::new, |(_, v)| v.clone())
-        };
-        let (c, co, number) = (value("c"), value("co"), value("countryCode"));
-        let mut present = countries::current(&c, &co);
-        let mut choices: Vec<Option<Country>> = vec![None];
-        if present.is_none() && !co.trim().is_empty() {
-            let unknown = Country {
-                code: c.clone(),
-                number: number.trim().parse().unwrap_or(0),
-                name: co.clone(),
-            };
-            choices.push(Some(unknown.clone()));
-            present = Some(unknown);
-        }
-        choices.extend(countries::sorted().into_iter().map(Some));
-        let labels: Vec<String> = choices
-            .iter()
-            .map(|p| match p {
-                None => tr("None"),
-                // The value read is shown as is (`co`), not translated.
-                Some(p) if Some(p) == present.as_ref() && countries::by_code(&p.code).is_none() => {
-                    p.name.clone()
-                }
-                Some(p) => p.label(),
-            })
-            .collect();
-        let selected = choices.iter().position(|p| *p == present).unwrap_or(0);
-        *imp.countries.borrow_mut() = choices;
         if let Some(model) = imp.country_row.model().and_downcast::<gtk::StringList>() {
-            let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
+            let labels: Vec<&str> = choices.labels.iter().map(String::as_str).collect();
             model.splice(0, model.n_items(), &labels);
         }
         imp.country_row
-            .set_selected(u32::try_from(selected).unwrap_or(0));
+            .set_selected(u32::try_from(choices.selected).unwrap_or(0));
     }
 
     // --- Changes in place ---------------------------------------------------------------
 
-    /// Input that cannot be applied: marked, and « Apply » waits.
-    fn mark_invalid(&self, row: &impl IsA<gtk::Widget>, attribute: &str, problem: Option<&str>) {
-        let mut invalid = self.imp().invalid.borrow_mut();
-        invalid.retain(|a| a != attribute);
+    /// Input that cannot be applied: marked (« Apply » waits, `SheetModel`).
+    fn mark_invalid(row: &impl IsA<gtk::Widget>, problem: Option<&str>) {
         match problem {
             None => {
                 row.remove_css_class("error");
@@ -1287,7 +1087,6 @@ impl Sheet {
             Some(problem) => {
                 row.add_css_class("error");
                 row.set_tooltip_text(Some(problem));
-                invalid.push(attribute.to_owned());
             }
         }
     }
@@ -1300,12 +1099,8 @@ impl Sheet {
         }
         imp.last_row.set(Some(entry.upcast_ref()));
         let (attribute, text) = (entry.widget_name().to_string(), entry.text().to_string());
-        self.mark_invalid(
-            entry,
-            &attribute,
-            sv::check_input(&attribute, &text).as_deref(),
-        );
-        let _ = imp.draft.borrow_mut().input(&attribute, &text);
+        let problem = imp.model.borrow_mut().input(&attribute, &text);
+        Self::mark_invalid(entry, problem.as_deref());
         self.update_bar();
     }
 
@@ -1316,73 +1111,46 @@ impl Sheet {
             return;
         }
         imp.last_row.set(Some(row.upcast_ref()));
-        let present = imp
-            .draft
-            .borrow()
-            .value("userAccountControl")
-            .trim()
-            .parse::<i64>()
-            .unwrap_or(0);
-        let new = sv::uac_with(present, flag, row.is_active());
-        let _ = imp
-            .draft
-            .borrow_mut()
-            .input("userAccountControl", &new.to_string());
-        self.update_change_required((new & 0xFFFF_FFFF) as u32);
+        let change = imp.model.borrow_mut().set_option(flag, row.is_active());
+        self.update_change_required(&change);
         self.update_bar();
     }
 
     /// « Must change the password »: not possible if the password never expires
     /// (`_actualiser_changement_exige`).
-    fn update_change_required(&self, uac: u32) {
+    fn update_change_required(&self, change: &sm::ChangeRequired) {
         let imp = self.imp();
         let switch = &imp.change_password_switch;
-        let possible = sv::change_possible(uac);
-        if !possible && switch.is_active() && !imp.filling.get() {
+        if !change.possible && switch.is_active() && !imp.filling.get() {
             switch.set_active(false);
         }
-        switch.set_sensitive(possible && !imp.read_only.get());
-        switch.set_subtitle(&if possible {
-            String::new()
-        } else {
-            tr("Not applicable: the password never expires.")
-        });
+        let read_only = imp.model.borrow().read_only;
+        switch.set_sensitive(change.possible && !read_only);
+        switch.set_subtitle(&change.subtitle);
     }
 
     /// `change_required`.
     fn change_required(&self) {
         let imp = self.imp();
-        if imp.filling.get() || imp.record.borrow().is_none() {
+        if imp.filling.get() || imp.model.borrow().record.is_none() {
             return;
         }
         imp.last_row
             .set(Some(imp.change_password_switch.upcast_ref()));
-        let origin = imp
-            .draft
-            .borrow()
-            .origin
-            .iter()
-            .find(|(a, _)| a == "pwdLastSet")
-            .map_or_else(String::new, |(_, v)| v.clone());
-        let value = sv::change_required_value(&origin, imp.change_password_switch.is_active());
-        let _ = imp.draft.borrow_mut().input("pwdLastSet", &value);
+        let required = imp.change_password_switch.is_active();
+        imp.model.borrow_mut().set_change_required(required);
         self.update_bar();
     }
 
     /// `country_changed`.
     fn country_changed(&self) {
         let imp = self.imp();
-        if imp.filling.get() || imp.record.borrow().is_none() || imp.countries.borrow().is_empty() {
+        if imp.filling.get() || !imp.model.borrow().has_countries() {
             return;
         }
         imp.last_row.set(Some(imp.country_row.upcast_ref()));
-        let choice = imp
-            .countries
-            .borrow()
-            .get(imp.country_row.selected() as usize)
-            .cloned();
-        if let Some(choice) = choice {
-            imp.draft.borrow_mut().input_country(choice.as_ref());
+        let index = imp.country_row.selected() as usize;
+        if imp.model.borrow_mut().set_country(index) {
             self.update_bar();
         }
     }
@@ -1390,56 +1158,37 @@ impl Sheet {
     /// `expiration_changed`.
     fn expiration_changed(&self) {
         let imp = self.imp();
-        if imp.filling.get() || imp.record.borrow().is_none() {
+        if imp.filling.get() {
             return;
         }
-        let origin = imp
-            .draft
-            .borrow()
-            .origin
-            .iter()
-            .find(|(a, _)| a == "accountExpires")
-            .map_or_else(String::new, |(_, v)| v.clone());
-        let mut end = None;
-        if imp.expiration_switch.is_active() {
-            match sv::parse_day(&imp.expiration_entry.text()) {
-                Ok(day) => end = Some(day),
-                Err(problem) => {
-                    self.mark_invalid(&*imp.expiration_entry, "accountExpires", Some(&problem));
-                    self.update_bar();
-                    return;
-                }
-            }
+        let (expires, day) = (
+            imp.expiration_switch.is_active(),
+            imp.expiration_entry.text().to_string(),
+        );
+        let set = imp.model.borrow_mut().set_expiration(expires, &day);
+        match set {
+            Ok(false) => return,
+            Ok(true) => Self::mark_invalid(&*imp.expiration_entry, None),
+            Err(problem) => Self::mark_invalid(&*imp.expiration_entry, Some(&problem)),
         }
-        self.mark_invalid(&*imp.expiration_entry, "accountExpires", None);
-        let _ = imp
-            .draft
-            .borrow_mut()
-            .input("accountExpires", &sv::expiration_value(&origin, end));
         self.update_bar();
     }
 
     /// `_actualiser_barre`.
-    fn update_bar(&self) {
+    pub(super) fn update_bar(&self) {
         let imp = self.imp();
-        let n = imp.draft.borrow().count();
-        imp.changes_bar.set_revealed(n > 0 && !imp.read_only.get());
-        imp.changes_summary.set_label(&fill(
-            &tr_n("{n} pending change", "{n} pending changes", n as u64),
-            &[("n", &n.to_string())],
-        ));
-        imp.apply_button
-            .set_sensitive(n > 0 && imp.invalid.borrow().is_empty());
-        self.set_can_close(n == 0);
+        let bar = imp.model.borrow().bar();
+        imp.changes_bar.set_revealed(bar.revealed);
+        imp.changes_summary.set_label(&bar.summary);
+        imp.apply_button.set_sensitive(bar.can_apply);
+        self.set_can_close(bar.can_close);
         imp.attribute_editor.refresh();
     }
 
     /// `abandon`.
     fn discard(&self) {
-        let record = self.imp().record.borrow().clone();
-        if let Some(record) = record {
-            let group =
-                matches!(&record.item, Item::Object(o) if matches!(**o, Object::Group { .. }));
+        let discarded = self.imp().model.borrow().discard();
+        if let Some((record, group)) = discarded {
             self.show(record);
             if group {
                 self.read_members(&self.dn());
@@ -1449,14 +1198,10 @@ impl Sheet {
 
     /// Closing refused while changes remain: proposes to discard them (`do_close_attempt`).
     fn close_attempt(&self) {
-        let alert = adw::AlertDialog::new(
-            Some(&tr("Discard the changes?")),
-            Some(&tr(
-                "The changes in these properties have not been applied.",
-            )),
-        );
-        alert.add_response("garder", &tr("Keep Editing"));
-        alert.add_response("abandonner", &tr("Discard"));
+        let question = sm::discard_question();
+        let alert = adw::AlertDialog::new(Some(&question.heading), Some(&question.body));
+        alert.add_response("garder", &question.keep);
+        alert.add_response("abandonner", &question.discard);
         alert.set_response_appearance("abandonner", adw::ResponseAppearance::Destructive);
         let weak = self.downgrade();
         alert.connect_response(None, move |_, response| {
@@ -1464,7 +1209,7 @@ impl Sheet {
                 return;
             }
             if let Some(sheet) = weak.upgrade() {
-                sheet.imp().draft.borrow_mut().clear();
+                sheet.imp().model.borrow_mut().draft.clear();
                 sheet.set_can_close(true);
                 sheet.close();
             }
@@ -1478,40 +1223,35 @@ impl Sheet {
         let Some(context) = writes::context(self) else {
             return;
         };
-        if imp.draft.borrow().count() == 0 {
+        if imp.model.borrow().draft.count() == 0 {
             return;
         }
         imp.apply_button.set_sensitive(false);
-        let (draft, dn, weak) = (imp.draft.borrow().clone(), self.dn(), self.downgrade());
+        let (draft, dn, weak) = (
+            imp.model.borrow().draft.clone(),
+            self.dn(),
+            self.downgrade(),
+        );
         let domain = context.profile.domain.clone();
         let connection = context.connection.clone();
         glib::spawn_future_local(async move {
-            let asked = dn.clone();
             let prepared =
-                gio::spawn_blocking(move || sv::prepare_changeset(&connection, &asked, &draft))
-                    .await;
+                gio::spawn_blocking(move || sv::prepare_changeset(&connection, &dn, &draft)).await;
             let Some(sheet) = weak.upgrade() else { return };
             sheet.update_bar();
-            let prepared = match prepared {
-                Ok(prepared) => prepared,
-                Err(_) => return,
-            };
-            match prepared {
-                Err(error) => {
-                    let message = errors::prepare_message(&error, &domain);
-                    let alert = adw::AlertDialog::new(Some(&tr("Cannot prepare")), Some(&message));
-                    alert.add_response("fermer", &tr("Close"));
+            let Ok(prepared) = prepared else { return };
+            match sm::apply_step(prepared, &domain) {
+                sm::ApplyStep::Failed { title, message } => {
+                    let alert = adw::AlertDialog::new(Some(&title), Some(&message));
+                    alert.add_response("fermer", &sm::close_label());
                     alert.present(Some(&sheet));
                 }
-                Ok(None) => {
-                    // The directory already has the values wanted (changed elsewhere meanwhile).
-                    sheet.imp().toasts.add_toast(adw::Toast::new(&tr(
-                        "The directory already has these values.",
-                    )));
-                    sheet.imp().draft.borrow_mut().clear();
+                sm::ApplyStep::AlreadyThere(notice) => {
+                    sheet.imp().toasts.add_toast(adw::Toast::new(&notice));
+                    sheet.imp().model.borrow_mut().draft.clear();
                     sheet.load();
                 }
-                Ok(Some(changeset)) => {
+                sm::ApplyStep::Propose(changeset) => {
                     let weak = sheet.downgrade();
                     let preview = writes::propose(
                         &sheet,
@@ -1533,46 +1273,52 @@ impl Sheet {
 
     /// `_ecriture_finie`: the preview closed without writing keeps the draft.
     fn write_finished(&self, report: Option<&Report>) {
-        if report.is_none() {
+        let written = self
+            .imp()
+            .model
+            .borrow_mut()
+            .write_finished(report.is_some());
+        if !written {
             return;
         }
-        self.imp().draft.borrow_mut().clear();
         self.update_bar();
         self.load();
     }
 
     // --- Members (changes) --------------------------------------------------------------
 
-    fn member_position(&self, dn: &str) -> Option<u32> {
+    /// Shows in the store what a gesture changed in the list of members.
+    fn member_changed(&self, change: &sm::MemberChange) {
         let store = &self.imp().members_store;
-        (0..store.n_items()).find(|&i| {
-            store
-                .item(i)
-                .and_downcast::<Element>()
-                .is_some_and(|e| e.view().dn.eq_ignore_ascii_case(dn))
-        })
+        match change {
+            sm::MemberChange::Appended(row) => store.append(&Self::member_element(row)),
+            sm::MemberChange::Removed(position) => {
+                store.remove(u32::try_from(*position).unwrap_or(u32::MAX));
+            }
+            sm::MemberChange::State(position, state) => {
+                let element = store
+                    .item(u32::try_from(*position).unwrap_or(u32::MAX))
+                    .and_downcast::<Element>();
+                if let Some(element) = element {
+                    element.set_etat(state.text());
+                }
+            }
+        }
     }
 
     /// Member to add (search dialog); without effect if it is already there
     /// (`ajouter_membre`).
     pub fn add_member(&self, view: ElementView) {
-        let imp = self.imp();
-        if let Some(position) = self.member_position(&view.dn) {
-            let element = imp.members_store.item(position).and_downcast::<Element>();
-            if let Some(element) = element
-                && element.etat() == tr("to remove")
-            {
-                imp.draft.borrow_mut().add_member(element.view().clone());
-                element.set_etat("");
-                self.update_bar();
-            }
-            return;
+        let change = {
+            let mut model = self.imp().model.borrow_mut();
+            let model = &mut *model;
+            model.members.add(&mut model.draft, view)
+        };
+        let Some(change) = change else { return };
+        self.member_changed(&change);
+        if matches!(change, sm::MemberChange::Appended(_)) {
+            self.count_members();
         }
-        imp.draft.borrow_mut().add_member(view.clone());
-        let element = Element::new(view);
-        element.set_etat(tr("to add"));
-        imp.members_store.append(&element);
-        self.count_members();
         self.update_bar();
     }
 
@@ -1580,20 +1326,16 @@ impl Sheet {
     fn remove_members(&self) {
         let imp = self.imp();
         let chosen = imp.members_selection.selection();
-        let mut positions: Vec<u32> = (0..chosen.size())
-            .map(|i| chosen.nth(u32::try_from(i).unwrap_or(u32::MAX)))
+        let positions: Vec<usize> = (0..chosen.size())
+            .map(|i| chosen.nth(u32::try_from(i).unwrap_or(u32::MAX)) as usize)
             .collect();
-        positions.sort_unstable_by(|a, b| b.cmp(a));
-        for position in positions {
-            let Some(element) = imp.members_store.item(position).and_downcast::<Element>() else {
-                continue;
-            };
-            imp.draft.borrow_mut().remove_member(element.view().clone());
-            if element.etat() == tr("to add") {
-                imp.members_store.remove(position);
-            } else {
-                element.set_etat(tr("to remove"));
-            }
+        let changes = {
+            let mut model = imp.model.borrow_mut();
+            let model = &mut *model;
+            model.members.remove(&mut model.draft, &positions)
+        };
+        for change in &changes {
+            self.member_changed(change);
         }
         imp.members_selection.unselect_all();
         self.count_members();
@@ -1604,8 +1346,9 @@ impl Sheet {
     fn selection_changed(&self) {
         let imp = self.imp();
         let empty = imp.members_selection.selection().is_empty();
+        let read_only = imp.model.borrow().read_only;
         imp.remove_members_button
-            .set_sensitive(!empty && !imp.read_only.get());
+            .set_sensitive(!empty && !read_only);
     }
 
     /// `add_members`.
@@ -1628,7 +1371,9 @@ impl Sheet {
     /// add), `-DN` (member to remove); account tabs (J9.3): `heures=DAYS:HOURS` (local
     /// time, `1-5:8-18`), `delegation=aucune|toute|services|services-tout`, `service+=SPN`,
     /// `service-=SPN`, `spn+=SPN`, `spn-=SPN`, `rbcd+=DN`, `rbcd-=SID`, `protection=0|1`,
-    /// `grille=1` (grid of the hours), `services=1` (« Add Services ») (trials).
+    /// `grille=1` (grid of the hours), `services=1` (« Add Services »); « Attributes »:
+    /// `attr:NAME=TEXT`; « Security »: `deleguer=SEARCH|TEMPLATE,TEMPLATE`, `ace=SDDL`,
+    /// `retirer=START` (`§` for `;`, and for `|` in `deleguer`) (trials).
     pub fn trial_input(&self, spec: &str) {
         let imp = self.imp();
         for piece in spec.split(";;").filter(|p| !p.is_empty()) {
@@ -1637,7 +1382,8 @@ impl Sheet {
                 continue;
             }
             if let Some(dn) = piece.strip_prefix('-') {
-                if let Some(position) = self.member_position(dn) {
+                let position = imp.model.borrow().members.position(dn);
+                if let Some(position) = position.and_then(|p| u32::try_from(p).ok()) {
                     imp.members_selection.select_item(position, true);
                     self.remove_members();
                 }
@@ -1654,12 +1400,17 @@ impl Sheet {
                 continue;
             }
             match name {
-                "deleguer" => imp.security_page.trial(Some(value), None, None),
-                // `§` stands for `;` (the inputs are separated by `;;`).
+                // `§` also stands for `|`, which separates the gestures of a scenario.
+                "deleguer" => imp
+                    .security_page
+                    .trial(Some(&value.replace('§', "|")), None, None),
+                // `§` stands for `;` (the inputs are separated by `;;`), here and in `retirer`.
                 "ace" => imp
                     .security_page
                     .trial(None, Some(&value.replace('§', ";")), None),
-                "retirer" => imp.security_page.trial(None, None, Some(value)),
+                "retirer" => imp
+                    .security_page
+                    .trial(None, None, Some(&value.replace('§', ";"))),
                 "chercher" => {
                     let dialog = self.add_members();
                     dialog.trial_search(value);
@@ -1668,10 +1419,7 @@ impl Sheet {
                 // « Create Home Folder » (ADR 0027).
                 "dossier-personnel" => self.create_home_folder(),
                 "pays" => {
-                    let position = imp.countries.borrow().iter().position(|c| match c {
-                        None => value.is_empty(),
-                        Some(c) => c.code == value,
-                    });
+                    let position = imp.model.borrow().country_position(value);
                     if let Some(position) = position {
                         imp.country_row
                             .set_selected(u32::try_from(position).unwrap_or(0));
@@ -1706,7 +1454,7 @@ impl Sheet {
         }
         eprintln!(
             "essai saisies : {} modification(s), {}",
-            imp.draft.borrow().count(),
+            imp.model.borrow().draft.count(),
             imp.changes_summary.label()
         );
     }
@@ -1737,7 +1485,7 @@ impl Sheet {
     /// A tab shown: the editor reads the object the first time (`page_changed`).
     fn page_changed(&self) {
         let imp = self.imp();
-        if imp.record.borrow().is_none() {
+        if imp.model.borrow().record.is_none() {
             return;
         }
         match imp.pages.visible_child_name().as_deref() {

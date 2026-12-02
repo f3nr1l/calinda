@@ -35,7 +35,7 @@ ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
 	cargo test --manifest-path rust/Cargo.toml --offline --locked --release \
 	    --config "source.crates-io.replace-with='vendored'" \
 	    --config "source.vendored.directory='rust/vendor-cargo'" \
-	    --target-dir $(builddir)/rust/target -p annuaire-app -p annuaire-codecs
+	    --target-dir $(builddir)/rust/target -p annuaire-app -p annuaire-views -p annuaire-codecs
 endif
 
 execute_after_dh_auto_clean:

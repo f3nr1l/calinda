@@ -24,13 +24,11 @@ use adw::prelude::*;
 use adw::subclass::prelude::*;
 use annuaire_core::changes::Report;
 use annuaire_core::dns_health::{self, Anomaly, Diagnosis, DnsState, Settings};
-use annuaire_core::dns_write;
 use gtk::{gio, glib};
 
-use crate::catalog::AppCatalog;
-use crate::errors;
+use crate::dns_form as df;
 use crate::health_views::{self as hv, AnomalyLine};
-use crate::i18n::{fill, tr};
+use crate::i18n::tr;
 use crate::writes::{self, Options};
 
 mod line {
@@ -320,11 +318,7 @@ impl HealthWindow {
                     window.diagnose();
                 }
                 Ok(Err(error)) => {
-                    let domain = &context.profile.domain;
-                    let problem = match &error {
-                        dns_health::ReadError::Failure(f) => errors::failure_problem(f, domain),
-                        dns_health::ReadError::Search(s) => errors::search_problem(s, domain),
-                    };
+                    let problem = hv::read_problem(&error, &context.profile.domain);
                     window.failed(&problem.message, &problem.detail);
                 }
                 Err(_) => {}
@@ -366,25 +360,22 @@ impl HealthWindow {
 
     fn show(&self, state: &DnsState, diagnosis: Diagnosis) {
         let imp = self.imp();
-        let lines: Vec<HealthLine> = diagnosis
-            .anomalies
-            .iter()
-            .map(|a| HealthLine::new(hv::line(a)))
-            .collect();
+        let view = hv::shown(state, &diagnosis);
+        let lines: Vec<HealthLine> = view.lines.into_iter().map(HealthLine::new).collect();
         imp.store.remove_all();
         imp.store.extend_from_slice(&lines);
         imp.selection.unselect_all();
-        imp.summary.set_label(&hv::summary(&diagnosis));
-        imp.reading
-            .set_label(&hv::read_text(&state.dc, state.read_at));
-        if lines.is_empty() {
-            imp.empty_page
-                .set_description(Some(&hv::summary(&diagnosis)));
-            imp.stack.set_visible_child_name("vide");
-        } else {
-            imp.details
-                .set_label(&tr("Choose an issue to read its details."));
-            imp.stack.set_visible_child_name("table");
+        imp.summary.set_label(&view.summary);
+        imp.reading.set_label(&view.reading);
+        match &view.details {
+            None => {
+                imp.empty_page.set_description(Some(&view.summary));
+                imp.stack.set_visible_child_name("vide");
+            }
+            Some(details) => {
+                imp.details.set_label(details);
+                imp.stack.set_visible_child_name("table");
+            }
         }
         *imp.diagnosis.borrow_mut() = Some(diagnosis);
         self.update_actions();
@@ -405,22 +396,8 @@ impl HealthWindow {
     fn chosen(&self) {
         let imp = self.imp();
         let chosen = self.chosen_anomalies();
-        match chosen.as_slice() {
-            [only] => imp.details.set_label(&hv::details(only)),
-            [] if imp.store.n_items() > 0 => imp
-                .details
-                .set_label(&tr("Choose an issue to read its details.")),
-            [] => {}
-            several => {
-                let fixable = several.iter().filter(|a| a.fix.is_some()).count();
-                imp.details.set_label(&fill(
-                    &tr("{n} issues selected, {c} of them with a proposed fix."),
-                    &[
-                        ("n", &several.len().to_string()),
-                        ("c", &fixable.to_string()),
-                    ],
-                ));
-            }
+        if let Some(text) = hv::chosen_text(&chosen, imp.store.n_items() as usize) {
+            imp.details.set_label(&text);
         }
         self.update_actions();
     }
@@ -432,28 +409,23 @@ impl HealthWindow {
     /// `_mettre_a_jour_actions`.
     fn update_actions(&self) {
         let imp = self.imp();
-        let possible = self.writing_possible();
         let chosen = self.chosen_anomalies();
-        let fixable = chosen.iter().any(|a| a.fix.is_some());
+        let offered = hv::gestures(
+            self.writing_possible(),
+            &chosen,
+            imp.store.n_items() as usize,
+        );
         for (name, enabled) in [
-            ("corriger", possible && fixable),
-            ("tout", imp.store.n_items() > 0),
-            ("annuler", possible),
+            ("corriger", offered.fix),
+            ("tout", offered.select_all),
+            ("annuler", offered.undo),
         ] {
             if let Some(action) = self.action(name) {
                 action.set_enabled(enabled);
             }
         }
-        imp.fix_button.set_label(&hv::fix_button(&chosen));
-        let text = if !possible {
-            Some(tr("Read-only profile: diagnosis only, no fix."))
-        } else if !chosen.is_empty() && !fixable {
-            Some(tr(
-                "No automatic fix for this selection: to be done by hand.",
-            ))
-        } else {
-            None
-        };
+        imp.fix_button.set_label(&offered.button);
+        let text = offered.notice;
         imp.write_state.set_visible(text.is_some());
         if let Some(text) = text {
             imp.write_state.set_label(&text);
@@ -478,25 +450,19 @@ impl HealthWindow {
     }
 
     fn fix(&self) {
-        let anomalies: Vec<Anomaly> = self
-            .chosen_anomalies()
-            .into_iter()
-            .filter(|a| a.fix.is_some())
-            .collect();
         let Some(context) = self.context() else {
             return;
         };
-        if anomalies.is_empty() || !self.writing_possible() {
+        let Some(requests) = hv::fix_requests(&self.chosen_anomalies()) else {
+            return;
+        };
+        if !self.writing_possible() {
             return;
         }
-        let requests = dns_health::requests(&anomalies);
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
             let (connection, asked) = (context.connection.clone(), requests.clone());
-            let built = gio::spawn_blocking(move || {
-                dns_write::build(&connection, asked, Arc::new(AppCatalog))
-            })
-            .await;
+            let built = gio::spawn_blocking(move || df::build(&connection, asked)).await;
             let Some(window) = weak.upgrade() else { return };
             match built {
                 Ok(Ok(changeset)) => {
@@ -504,14 +470,13 @@ impl HealthWindow {
                         &window,
                         changeset,
                         Options {
-                            retry: Some(dns_write::rebuild(requests, Arc::new(AppCatalog))),
+                            retry: Some(df::retry(requests)),
                             ..Options::default()
                         },
                     );
                 }
                 Ok(Err(error)) => {
-                    let (message, detail) =
-                        crate::dns::prepare_message(&error, &context.profile.domain);
+                    let (message, detail) = df::prepare_message(&error, &context.profile.domain);
                     writes::show_error(&window, &tr("Cannot fix"), &message, &detail);
                 }
                 Err(_) => {}
@@ -566,17 +531,7 @@ impl HealthWindow {
         let imp = self.imp();
         (0..imp.store.n_items())
             .filter_map(|i| imp.store.item(i).and_downcast::<HealthLine>())
-            .map(|l| {
-                let v = l.view();
-                format!(
-                    "{} | {} | {} | {}\n{}",
-                    v.severity,
-                    v.rule,
-                    v.title,
-                    v.fix,
-                    hv::details(&v.anomaly)
-                )
-            })
+            .map(|l| hv::trial_line(l.view()))
             .collect()
     }
 }

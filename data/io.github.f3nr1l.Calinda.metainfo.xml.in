@@ -23,6 +23,17 @@
   <!-- translate="no" : notes de version et nom du développeur hors catalogue. Notes en
        anglais, la langue source depuis la bascule (1.1.0). -->
   <releases>
+    <release version="1.5.2" date="2026-12-01">
+      <description translate="no">
+        <p>Bug fixes.</p>
+        <ul>
+          <li>“New User” and “New Contact” no longer close the application at the first letter typed.</li>
+          <li>The “Security” tab and the contents of an object just created are read on the domain controller that wrote them, instead of answering that the object no longer exists until replication.</li>
+          <li>The Group Policy banner no longer reports the SYSVOL of an unreachable domain controller as different: it says what could not be read and compared.</li>
+          <li>The preview of an audit-only change shows the audit entries (SACL).</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.5.0" date="2026-10-30">
       <description translate="no">
         <p>Reading the encrypted LAPS password.</p>

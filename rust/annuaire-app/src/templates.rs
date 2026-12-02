@@ -13,6 +13,9 @@
 //! Settings »). The raw registry is changed entry by entry too (add, change, remove), through
 //! the same draft, replayed likewise on the file read again. An unreadable `Registry.pol`
 //! blocks the writing of its part.
+//!
+//! What is read, the draft, what the page shows and the sheet of a policy are held by
+//! `template_model`, without GTK; this module shows them and gives the gestures back.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
@@ -23,31 +26,21 @@ use std::time::Instant;
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use annuaire_codecs::registry_pol::{self as rp, Entry};
-use annuaire_core::admx::{
-    self as admx, Control, ControlKind, Element, ElementKind, Policy, Store,
-};
-use annuaire_core::admx_store::{self, LoadError};
+use annuaire_core::admx::Store;
 use annuaire_core::gpo::Part;
-use annuaire_core::gpo_content as gc;
-use annuaire_core::gpo_write::GpoError;
-use annuaire_core::policies::{
-    self as pol, Footprint, OptionValue, Options, Registry, Setting, State,
-};
+use annuaire_core::policies::{Setting, State};
 use gtk::{gio, glib};
 
-use crate::errors;
 use crate::gpo_editor::{GpoEditor, Section};
-use crate::gpo_editor_views::{
-    Anchor, ContentFile, EditorNode, Modification, NodeData, part_label, part_value,
-};
-use crate::i18n::{fill, tr, tr_ctx};
+use crate::gpo_editor_views::{Anchor, ContentFile, EditorNode, Modification, NodeData};
+use crate::i18n::tr;
 use crate::scope::TemplateScope;
-use crate::template_views::{
-    self as tv, Addition, RawAction, RawForm, Row, States, TemplateView, ViewKind,
+use crate::template_model::{
+    self as tm, EntriesContent, FieldInput, FieldKind, ListContent, Opening, OptionField,
+    OptionItem, PageContent, PolicyForm, StoreEffect, TemplatesModel,
 };
+use crate::template_views::{self as tv, RawForm, Row, TemplateView};
 use crate::writes;
-
-const PARTS: [Part; 2] = [Part::Computer, Part::User];
 
 fn escape(text: &str) -> String {
     glib::markup_escape_text(text).to_string()
@@ -107,26 +100,11 @@ impl RowObject {
 
 // --- The section --------------------------------------------------------------------------------
 
-/// What the section knows of the store: not read yet, being read, read (`None`: no central
-/// store on this DC), unreadable.
-#[derive(Debug, Clone)]
-enum StoreState {
-    NotRead,
-    Reading,
-    Read(Option<Arc<Store>>),
-    Error(String),
-}
-
 #[derive(Debug)]
 struct Inner {
     editor: glib::WeakRef<GpoEditor>,
-    store: StoreState,
-    entries: HashMap<Part, Vec<Entry>>,
-    unreadable: HashMap<Part, String>,
-    states: HashMap<Part, States>,
-    removals: HashMap<Part, Vec<Entry>>,
-    additions: HashMap<Part, Vec<Addition>>,
-    known: HashMap<Part, Footprint>,
+    /// What is read and the draft (`template_model`).
+    model: TemplatesModel,
     page: Option<TemplatesPage>,
     /// Instant the store was ready (measures of the trials).
     ready_at: Option<Instant>,
@@ -146,13 +124,7 @@ impl TemplatesSection {
             me: me.clone(),
             inner: RefCell::new(Inner {
                 editor: glib::WeakRef::new(),
-                store: StoreState::NotRead,
-                entries: HashMap::new(),
-                unreadable: HashMap::new(),
-                states: HashMap::new(),
-                removals: HashMap::new(),
-                additions: HashMap::new(),
-                known: HashMap::new(),
+                model: TemplatesModel::new(),
                 page: None,
                 ready_at: None,
             }),
@@ -163,78 +135,30 @@ impl TemplatesSection {
         self.inner.borrow().editor.upgrade()
     }
 
-    pub fn store(&self) -> Option<Arc<Store>> {
-        match &self.inner.borrow().store {
-            StoreState::Read(store) => store.clone(),
-            _ => None,
-        }
+    /// The profile of the connection is read-only.
+    fn read_only(&self) -> bool {
+        self.editor()
+            .and_then(|e| e.context())
+            .is_some_and(|c| c.profile.read_only)
     }
 
-    pub fn states(&self, part: Part) -> States {
-        self.inner
-            .borrow()
-            .states
-            .get(&part)
-            .cloned()
-            .unwrap_or_default()
+    pub fn store(&self) -> Option<Arc<Store>> {
+        self.inner.borrow().model.store()
     }
 
     /// Takes a removal of a raw entry of the Registry.pol (« Extra Registry Settings » and
     /// « Registry (raw) »), put in the draft. An entry typed and not written yet leaves the
     /// draft; the one of the file it changed is removed (`retirer`).
     pub fn remove(&self, part: Part, entry: &Entry) {
-        {
-            let mut inner = self.inner.borrow_mut();
-            let additions = inner.additions.entry(part).or_default();
-            let addition = additions
-                .iter()
-                .position(|a| &a.1 == entry)
-                .map(|i| additions.remove(i));
-            let of_file = match addition {
-                Some((old, _)) => old,
-                None => Some(entry.clone()),
-            };
-            if let Some(e) = of_file {
-                let removals = inner.removals.entry(part).or_default();
-                if !removals.contains(&e) {
-                    removals.push(e);
-                }
-            }
-        }
+        self.inner.borrow_mut().model.remove(part, entry);
         self.modified();
     }
 
     /// Raw entry added (`old` `None`) or changed, put in the draft. An entry already typed is
     /// replaced in the draft, which keeps the entry of the file it changed (`poser`).
     pub fn put(&self, part: Part, old: Option<&Entry>, new: Entry) {
-        {
-            let mut inner = self.inner.borrow_mut();
-            let additions = inner.additions.entry(part).or_default();
-            match old.and_then(|o| additions.iter_mut().find(|a| &a.1 == o)) {
-                Some(slot) => slot.1 = new,
-                None => additions.push((old.cloned(), new)),
-            }
-        }
+        self.inner.borrow_mut().model.put(part, old, new);
         self.modified();
-    }
-
-    /// The entry comes from the draft (typed, not written yet) (`saisie`).
-    pub fn typed(&self, part: Part, entry: &Entry) -> bool {
-        self.inner
-            .borrow()
-            .additions
-            .get(&part)
-            .is_some_and(|a| a.iter().any(|x| &x.1 == entry))
-    }
-
-    /// The entries of the file as the draft of the raw registry will leave them (`brutes`).
-    pub fn raw_entries(&self, part: Part) -> Vec<Entry> {
-        let inner = self.inner.borrow();
-        tv::apply_raw(
-            inner.entries.get(&part).map_or(&[][..], Vec::as_slice),
-            inner.removals.get(&part).map_or(&[][..], Vec::as_slice),
-            inner.additions.get(&part).map_or(&[][..], Vec::as_slice),
-        )
     }
 
     fn modified(&self) {
@@ -254,33 +178,29 @@ impl TemplatesSection {
     /// Puts a setting in the draft (or takes it out if it comes back to what is read)
     /// (`regler`).
     pub fn set(&self, part: Part, policy: &str, setting: Setting) {
-        self.inner
-            .borrow_mut()
-            .states
-            .entry(part)
-            .or_default()
-            .set(policy, setting);
+        self.inner.borrow_mut().model.set(part, policy, setting);
         self.modified();
     }
 
     /// Reason to refuse a change of this part, else `None` (`modifiable`).
     pub fn refusal(&self, part: Part) -> Option<String> {
-        if let Some(error) = self.inner.borrow().unreadable.get(&part) {
-            return Some(fill(
-                &tr(
-                    "The Registry.pol of this part is unreadable ({erreur}): nothing will be written to it.",
-                ),
-                &[("erreur", error)],
-            ));
-        }
-        if self
-            .editor()
-            .and_then(|e| e.context())
-            .is_some_and(|c| c.profile.read_only)
-        {
-            return Some(tr("Read-only profile."));
-        }
-        None
+        let read_only = self.read_only();
+        self.inner.borrow().model.refusal(part, read_only)
+    }
+
+    /// What the page shows for a node, with the text searched and the filter.
+    fn page_content(&self, view: &TemplateView, search: &str, configured: bool) -> tm::Page {
+        let read_only = self.read_only();
+        self.inner
+            .borrow()
+            .model
+            .page(view, search, configured, read_only)
+    }
+
+    /// What a row of the list opens.
+    fn opening(&self, view: &TemplateView, row: &Row) -> Option<Opening> {
+        let read_only = self.read_only();
+        self.inner.borrow().model.open(view, row, read_only)
     }
 
     // --- Store and states ------------------------------------------------------------------
@@ -290,106 +210,38 @@ impl TemplatesSection {
         let Some(context) = editor.context() else {
             return;
         };
-        self.inner.borrow_mut().store = StoreState::Reading;
+        self.inner.borrow_mut().model.store_reading();
         let connection = context.connection.clone();
         let domain = context.profile.domain.clone();
         let me = self.me.clone();
         glib::spawn_future_local(async move {
-            let read = gio::spawn_blocking(move || {
-                let preferred = admx::preferred_languages(&|n| std::env::var(n).ok());
-                admx_store::load(&connection, &preferred)
-            })
-            .await;
+            let read = gio::spawn_blocking(move || tm::read_store(&connection)).await;
             let Some(section) = me.upgrade() else { return };
-            match read {
-                Ok(Ok(loading)) => {
-                    {
-                        let mut inner = section.inner.borrow_mut();
-                        inner.store = StoreState::Read(loading.store.map(Arc::new));
-                        inner.ready_at = Some(Instant::now());
-                    }
-                    section.compute();
-                    section.banner();
+            let Ok(read) = read else { return };
+            let effect = {
+                let mut inner = section.inner.borrow_mut();
+                let effect = inner.model.store_read(read, &domain);
+                if effect == StoreEffect::Rebuild {
+                    inner.ready_at = Some(Instant::now());
+                }
+                effect
+            };
+            section.banner();
+            match effect {
+                StoreEffect::Rebuild => {
                     if let Some(editor) = section.editor() {
                         editor.rebuild();
                     }
                 }
-                Ok(Err(error)) => {
-                    let message = match error {
-                        LoadError::Failure(f) => errors::failure_problem(&f, &domain).message,
-                        LoadError::Sysvol(e) => errors::sysvol_problem(&e, "").1.message,
-                    };
-                    section.inner.borrow_mut().store = StoreState::Error(message);
-                    section.banner();
-                    section.refresh_page();
-                }
-                Err(_) => {}
+                StoreEffect::Refresh => section.refresh_page(),
             }
         });
     }
 
-    /// States read of the policies configured, and what the templates know (`_calculer`).
-    fn compute(&self) {
-        let Some(store) = self.store() else { return };
-        let mut inner = self.inner.borrow_mut();
-        for part in PARTS {
-            let class = tv::class_of(part);
-            inner
-                .known
-                .entry(part)
-                .or_insert_with(|| pol::store_footprint(&store, class));
-            let entries = inner.entries.get(&part).cloned().unwrap_or_default();
-            let registry = Registry::new(&entries);
-            let read: HashMap<String, Setting> = pol::configured(&store, class, &entries)
-                .into_iter()
-                .filter_map(|ident| {
-                    let p = store.policy(&ident)?;
-                    Some((ident, pol::read_setting(p, &registry)))
-                })
-                .collect();
-            inner.states.entry(part).or_default().read = read;
-        }
-    }
-
-    pub fn extra(&self, part: Part) -> Vec<Entry> {
-        let known = self.inner.borrow().known.get(&part).cloned();
-        let Some(known) = known else {
-            return Vec::new();
-        };
-        pol::extra(&known, &self.raw_entries(part))
-    }
-
     fn banner(&self) {
         let Some(editor) = self.editor() else { return };
-        let mut texts = Vec::new();
-        let inner = self.inner.borrow();
-        match &inner.store {
-            StoreState::Error(e) => texts.push(fill(
-                &tr("Unreadable administrative templates: {erreur}"),
-                &[("erreur", e)],
-            )),
-            StoreState::Read(None) => {
-                texts.push(tr(
-                    "No central store of templates: only the raw registry is shown.",
-                ));
-            }
-            StoreState::Read(Some(store)) if !store.errors.is_empty() => texts.push(fill(
-                &tr("{n} problem(s) in the central store (files skipped or without texts)."),
-                &[("n", &store.errors.len().to_string())],
-            )),
-            _ => {}
-        }
-        for part in PARTS {
-            if let Some(error) = inner.unreadable.get(&part) {
-                texts.push(fill(
-                    &tr("{partie}: unreadable Registry.pol ({erreur})."),
-                    &[("partie", &part_label(part)), ("erreur", error)],
-                ));
-            }
-        }
-        drop(inner);
-        let text = texts.join(" ");
-        editor.show_banner((!text.is_empty()).then_some(text.as_str()));
+        let text = self.inner.borrow().model.banner();
+        editor.show_banner(text.as_deref());
     }
 
     /// Instant the store was ready (trials).
@@ -404,45 +256,16 @@ impl Section for TemplatesSection {
     }
 
     fn files(&self) -> Vec<ContentFile> {
-        PARTS
-            .iter()
-            .map(|p| ContentFile::new(*p, gc::REGISTRY_POL))
-            .collect()
+        self.inner.borrow().model.files()
     }
 
     fn load(&self, editor: &GpoEditor, contents: &HashMap<ContentFile, Option<Vec<u8>>>) {
-        let read_store;
-        {
+        let read_store = {
             let mut inner = self.inner.borrow_mut();
             inner.editor.set(Some(editor));
-            inner.unreadable.clear();
-            for part in PARTS {
-                let raw = contents
-                    .get(&ContentFile::new(part, gc::REGISTRY_POL))
-                    .cloned()
-                    .flatten();
-                let entries = match raw.as_deref() {
-                    Some(bytes) if !bytes.is_empty() => match rp::read(bytes) {
-                        Ok(e) => e,
-                        Err(e) => {
-                            inner
-                                .unreadable
-                                .insert(part, crate::codec_texts::codec_message(&e.to_string()));
-                            Vec::new()
-                        }
-                    },
-                    _ => Vec::new(),
-                };
-                inner.entries.insert(part, entries);
-                inner.states.insert(part, States::default());
-                inner.removals.insert(part, Vec::new());
-                inner.additions.insert(part, Vec::new());
-            }
-            read_store = matches!(inner.store, StoreState::NotRead);
-        }
-        if self.store().is_some() {
-            self.compute();
-        } else if read_store {
+            inner.model.load(contents)
+        };
+        if read_store {
             self.read_store();
         }
         self.banner();
@@ -450,8 +273,7 @@ impl Section for TemplatesSection {
     }
 
     fn nodes(&self, part: Part) -> Vec<(Anchor, Vec<EditorNode>)> {
-        let store = self.store();
-        tv::nodes(store.as_deref(), part, !self.extra(part).is_empty())
+        self.inner.borrow().model.nodes(part)
     }
 
     fn page(&self, _editor: &GpoEditor, node: &EditorNode) -> gtk::Widget {
@@ -469,78 +291,11 @@ impl Section for TemplatesSection {
     }
 
     fn modifications(&self) -> Vec<Modification> {
-        let store = self.store();
-        let inner = self.inner.borrow();
-        let mut out = Vec::new();
-        for part in PARTS {
-            let draft: Vec<(String, Setting)> = if store.is_some() {
-                inner
-                    .states
-                    .get(&part)
-                    .map(|s| s.draft.clone())
-                    .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-            let removals = inner.removals.get(&part).cloned().unwrap_or_default();
-            let additions = inner.additions.get(&part).cloned().unwrap_or_default();
-            if draft.is_empty() && removals.is_empty() && additions.is_empty() {
-                continue;
-            }
-            let mut lines: Vec<String> = Vec::new();
-            if let Some(store) = &store {
-                lines.extend(draft.iter().filter_map(|(ident, setting)| {
-                    store
-                        .policy(ident)
-                        .map(|p| tv::preview_line(p, part, setting))
-                }));
-            }
-            lines.extend(removals.iter().map(|e| tv::removal_line(part, e)));
-            lines.extend(
-                additions
-                    .iter()
-                    .map(|(old, new)| tv::addition_line(part, old.as_ref(), new)),
-            );
-            let store = store.clone();
-            out.push(Modification {
-                file: ContentFile::new(part, gc::REGISTRY_POL),
-                modify: Arc::new(move |raw: Option<&[u8]>| {
-                    let current = match raw {
-                        Some(bytes) if !bytes.is_empty() => {
-                            rp::read(bytes).map_err(|e| GpoError::Invalid(e.to_string()))?
-                        }
-                        _ => Vec::new(),
-                    };
-                    let before = tv::apply_raw(&current, &removals, &additions);
-                    let after = match &store {
-                        Some(store) => tv::apply_settings(&before, store, &draft),
-                        None => before,
-                    };
-                    rp::encode(&after)
-                        .map(Some)
-                        .map_err(|e| GpoError::Invalid(e.to_string()))
-                }),
-                extension: Some(gc::registry_extension(part)),
-                lines,
-                remove_extensions: Vec::new(),
-            });
-        }
-        out
+        self.inner.borrow().model.modifications()
     }
 
     fn discard(&self) {
-        {
-            let mut inner = self.inner.borrow_mut();
-            for s in inner.states.values_mut() {
-                s.draft.clear();
-            }
-            for r in inner.removals.values_mut() {
-                r.clear();
-            }
-            for a in inner.additions.values_mut() {
-                a.clear();
-            }
-        }
+        self.inner.borrow_mut().model.discard();
         self.refresh_page();
     }
 
@@ -729,83 +484,36 @@ impl TemplatesPage {
         };
         imp.searched_at.set(Some(Instant::now()));
         imp.shown_at.set(None);
-        let store = s.store();
-        let in_list = matches!(
-            view.kind,
-            ViewKind::Root | ViewKind::Category | ViewKind::All
-        );
+        let page = s.page_content(&view, &imp.search.text(), imp.configured_only.is_active());
         if let Some(parent) = imp.search.parent() {
-            parent.set_visible(in_list && store.is_some());
+            parent.set_visible(page.search_visible);
         }
-        match view.kind {
-            ViewKind::Raw => {
-                self.show_entries(
-                    &tr("All entries of Registry.pol"),
-                    &tr("The file as it is, in its order, including what policies write."),
-                    &s.raw_entries(view.part),
-                );
-                return;
-            }
-            ViewKind::Extra => {
-                self.show_entries(
-                    &tr("Extra Registry Settings"),
-                    &tr(
-                        "Registry.pol entries that no administrative template of the central store describes. They are kept as they are on every write.",
-                    ),
-                    &s.extra(view.part),
-                );
-                return;
-            }
-            _ => {}
+        match page.content {
+            PageContent::Entries(content) => self.show_entries(view.part, &content),
+            PageContent::Waiting => imp.state.set_visible_child_name("chargement"),
+            PageContent::Absent => imp.state.set_visible_child_name("absent"),
+            PageContent::List(list) => self.fill(list),
         }
-        let Some(store) = store else {
-            let waiting = matches!(
-                s.inner.borrow().store,
-                StoreState::Reading | StoreState::NotRead
-            );
-            imp.state
-                .set_visible_child_name(if waiting { "chargement" } else { "absent" });
-            return;
-        };
-        let rows = tv::rows(
-            &store,
-            view.part,
-            &view,
-            &s.states(view.part),
-            &imp.search.text(),
-            imp.configured_only.is_active(),
-        );
-        self.fill(rows);
     }
 
-    fn fill(&self, rows: Vec<Row>) {
+    fn fill(&self, list: ListContent) {
         let imp = self.imp();
         let old = usize::try_from(imp.selection.selected())
             .ok()
             .and_then(|i| imp.rows.borrow().get(i).and_then(|r| r.policy.clone()));
+        let ListContent { rows, empty } = list;
         let store = gio::ListStore::new::<RowObject>();
         let objects: Vec<RowObject> = rows.iter().cloned().map(RowObject::new).collect();
         store.extend_from_slice(&objects);
         *imp.rows.borrow_mut() = rows.clone();
         imp.selection.set_model(Some(&store));
-        if rows.is_empty() {
-            let text = imp.search.text().trim().to_owned();
-            imp.empty.set_title(&tr("No Policy"));
-            let description = if !text.is_empty() {
-                fill(&tr("Nothing matches “{texte}”."), &[("texte", &text)])
-            } else if imp.configured_only.is_active() {
-                tr("No setting configured here.")
-            } else {
-                tr("This folder is empty.")
-            };
-            imp.empty.set_description(Some(&escape(&description)));
+        if let Some(empty) = empty {
+            imp.empty.set_title(&empty.title);
+            imp.empty.set_description(Some(&escape(&empty.description)));
             imp.state.set_visible_child_name("vide");
         } else {
             imp.state.set_visible_child_name("liste");
-            if let Some(old) = old
-                && let Some(rank) = rows
-                    .iter()
-                    .position(|r| r.policy.as_deref() == Some(old.as_str()))
+            if let Some(rank) = tm::rank_of(&rows, old.as_deref())
                 && let Ok(rank) = u32::try_from(rank)
             {
                 imp.selection.set_selected(rank);
@@ -814,33 +522,30 @@ impl TemplatesPage {
         imp.shown_at.set(Some(Instant::now()));
     }
 
-    fn show_entries(&self, title: &str, description: &str, entries: &[Entry]) {
+    fn show_entries(&self, part: Part, content: &EntriesContent) {
         let imp = self.imp();
-        let (Some(view), Some(s)) = (imp.view.borrow().clone(), self.section()) else {
+        let Some(s) = self.section() else {
             return;
         };
-        let part = view.part;
-        imp.entries_group.set_title(&escape(title));
+        imp.entries_group.set_title(&escape(&content.title));
         imp.entries_group
-            .set_description(Some(&escape(description)));
+            .set_description(Some(&escape(&content.description)));
         while let Some(row) = imp.entries_list.row_at_index(0) {
             imp.entries_list.remove(&row);
         }
-        let refusal = s.refusal(part);
-        imp.add_button.set_sensitive(refusal.is_none());
-        *imp.shown.borrow_mut() = entries.to_vec();
-        for entry in entries {
-            let (name, detail) = tv::raw_row(part, entry);
+        imp.add_button.set_sensitive(content.writable);
+        *imp.shown.borrow_mut() = content.rows.iter().map(|r| r.entry.clone()).collect();
+        for shown in &content.rows {
             let row = adw::ActionRow::builder()
-                .title(escape(&name).as_str())
-                .subtitle(escape(&detail).as_str())
+                .title(escape(&shown.name).as_str())
+                .subtitle(escape(&shown.detail).as_str())
                 .subtitle_lines(0)
                 .build();
             row.add_css_class("property");
-            if refusal.is_none() && tv::raw_form(Some(entry)).is_some() {
+            if shown.editable {
                 // Enter (or a click) opens the change of the entry.
                 row.set_activatable(true);
-                let (weak, e) = (self.downgrade(), entry.clone());
+                let (weak, e) = (self.downgrade(), shown.entry.clone());
                 row.connect_activated(move |_| {
                     if let Some(page) = weak.upgrade() {
                         page.input(Some(e.clone()));
@@ -849,30 +554,24 @@ impl TemplatesPage {
             } else {
                 row.set_subtitle_selectable(true);
             }
-            if s.typed(part, entry) {
+            if shown.typed {
                 let mark = gtk::Image::from_icon_name("document-edit-symbolic");
                 mark.add_css_class("accent");
-                mark.set_tooltip_text(Some(&tr("Changed, not saved yet")));
+                mark.set_tooltip_text(Some(&content.typed_tooltip));
                 row.add_prefix(&mark);
                 row.upcast_ref::<gtk::Widget>().update_property(&[
-                    gtk::accessible::Property::Description(&tr_ctx(
-                        "feminine",
-                        "Changed, not saved yet",
-                    )),
+                    gtk::accessible::Property::Description(&content.typed_description),
                 ]);
             }
             let remove = gtk::Button::builder()
                 .icon_name("user-trash-symbolic")
                 .valign(gtk::Align::Center)
-                .tooltip_text(tr("Remove this entry from Registry.pol").as_str())
-                .sensitive(refusal.is_none())
+                .tooltip_text(content.remove_tooltip.as_str())
+                .sensitive(content.writable)
                 .build();
             remove.add_css_class("flat");
-            remove.update_property(&[gtk::accessible::Property::Label(&fill(
-                &tr("Remove the entry {nom}"),
-                &[("nom", &name)],
-            ))]);
-            let (weak, e) = (Rc::downgrade(&s), entry.clone());
+            remove.update_property(&[gtk::accessible::Property::Label(&shown.remove_label)]);
+            let (weak, e) = (Rc::downgrade(&s), shown.entry.clone());
             remove.connect_clicked(move |_| {
                 if let Some(section) = weak.upgrade() {
                     section.remove(part, &e);
@@ -881,11 +580,11 @@ impl TemplatesPage {
             row.add_suffix(&remove);
             imp.entries_list.append(&row);
         }
-        if entries.is_empty() {
+        if content.rows.is_empty() {
             imp.entries_list.append(
                 &adw::ActionRow::builder()
-                    .title(tr("No entry").as_str())
-                    .subtitle(tr("The file is missing or empty.").as_str())
+                    .title(content.empty_title.as_str())
+                    .subtitle(content.empty_subtitle.as_str())
                     .build(),
             );
         }
@@ -929,7 +628,7 @@ impl TemplatesPage {
         let Some(entry) = imp.shown.borrow().get(rank).cloned() else {
             return false;
         };
-        let (name, _) = tv::raw_row(view.part, &entry);
+        let announce = tm::removed_text(view.part, &entry);
         s.remove(view.part, &entry);
         let n = imp.shown.borrow().len();
         let next = rank.min(n.saturating_sub(1));
@@ -939,14 +638,7 @@ impl TemplatesPage {
         {
             row.grab_focus();
         }
-        writes::announce(
-            self,
-            &fill(
-                &tr("Entry {nom} removed in the draft (Ctrl+S saves)."),
-                &[("nom", &name)],
-            ),
-            None,
-        );
+        writes::announce(self, &announce, None);
         true
     }
 
@@ -996,37 +688,30 @@ impl TemplatesPage {
         let (Some(view), Some(s)) = (self.imp().view.borrow().clone(), self.section()) else {
             return;
         };
-        if let Some(category) = &row.category {
-            if let Some(editor) = s.editor() {
-                editor.choose(&format!(
-                    "{}:{}:{category}",
-                    tv::SECTION,
-                    part_value(view.part)
-                ));
-            }
-            return;
-        }
-        let (Some(ident), Some(store)) = (row.policy.clone(), s.store()) else {
-            return;
-        };
-        let Some(policy) = store.policy(&ident).cloned() else {
-            return;
-        };
-        let part = view.part;
-        let weak = Rc::downgrade(&s);
-        PolicyDialog::new(
-            &policy,
-            part,
-            &s.states(part).setting(&ident),
-            Some(&store),
-            s.refusal(part),
-            Box::new(move |setting| {
-                if let Some(section) = weak.upgrade() {
-                    section.set(part, &ident, setting);
+        match s.opening(&view, row) {
+            Some(Opening::Category(key)) => {
+                if let Some(editor) = s.editor() {
+                    editor.choose(&key);
                 }
-            }),
-        )
-        .present(Some(self));
+            }
+            Some(Opening::Policy(form)) => {
+                let Some(ident) = row.policy.clone() else {
+                    return;
+                };
+                let part = view.part;
+                let weak = Rc::downgrade(&s);
+                PolicyDialog::new(
+                    *form,
+                    Box::new(move |setting| {
+                        if let Some(section) = weak.upgrade() {
+                            section.set(part, &ident, setting);
+                        }
+                    }),
+                )
+                .present(Some(self));
+            }
+            None => {}
+        }
     }
 
     // --- Trials ---------------------------------------------------------------------------------
@@ -1103,20 +788,17 @@ impl TemplatesPage {
 
 // --- Sheet of a policy --------------------------------------------------------------------------
 
-type ReadOption = Box<dyn Fn() -> Option<OptionValue>>;
+type ReadInput = Box<dyn Fn() -> FieldInput>;
 
-/// An option in the sheet: its widget, its value, its error (`_Champ`).
+/// An option in the sheet: its widget, what it holds, its error (`_Champ`).
 pub struct Field {
-    element: Element,
     row: gtk::Widget,
-    read: ReadOption,
+    read: ReadInput,
 }
 
 impl std::fmt::Debug for Field {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Field")
-            .field("element", &self.element.id)
-            .finish_non_exhaustive()
+        f.debug_struct("Field").finish_non_exhaustive()
     }
 }
 
@@ -1129,15 +811,6 @@ impl Field {
         }
         self.row.set_tooltip_text(text);
     }
-}
-
-fn text_lines(view: &gtk::TextView) -> Vec<String> {
-    let buffer = view.buffer();
-    let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
-    text.split('\n')
-        .filter(|l| !l.trim().is_empty())
-        .map(str::to_owned)
-        .collect()
 }
 
 /// What follows « Apply » in the sheet.
@@ -1171,9 +844,9 @@ mod policy_imp {
         pub file: TemplateChild<adw::ActionRow>,
         #[template_child]
         pub help: TemplateChild<gtk::Label>,
-        pub policy: OnceCell<Policy>,
+        /// The sheet as it opened: texts, options, refusal (`template_model`).
+        pub form: OnceCell<PolicyForm>,
         pub fields: RefCell<Vec<Field>>,
-        pub refusal: RefCell<Option<String>>,
         pub apply: RefCell<Option<ApplySetting>>,
         pub ready: Cell<bool>,
     }
@@ -1226,79 +899,23 @@ glib::wrapper! {
 }
 
 impl PolicyDialog {
-    pub fn new(
-        policy: &Policy,
-        part: Part,
-        setting: &Setting,
-        store: Option<&Store>,
-        refusal: Option<String>,
-        apply: ApplySetting,
-    ) -> Self {
+    pub fn new(form: PolicyForm, apply: ApplySetting) -> Self {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
-        let _ = imp.policy.set(policy.clone());
-        *imp.refusal.borrow_mut() = refusal.clone();
         *imp.apply.borrow_mut() = Some(apply);
-        dialog.set_title(&policy.label);
-        imp.title.set_title(&policy.label);
-        let path: Vec<String> = store
-            .map(|s| {
-                s.path(policy.category.as_deref())
-                    .iter()
-                    .map(|c| c.label.clone())
-                    .collect()
-            })
-            .unwrap_or_default();
-        imp.title.set_subtitle(&if path.is_empty() {
-            part_label(part)
-        } else {
-            path.join(" › ")
-        });
-        let mut description = part_label(part);
-        if setting.state == State::Undetermined {
-            description = tr(
-                "The Registry.pol sets values of this policy that its template does not expect. Choosing a state replaces them.",
-            );
-        }
-        if let Some(r) = &refusal {
-            description.clone_from(r);
-        }
-        imp.state_group.set_description(Some(&escape(&description)));
-        imp.supported_on
-            .set_subtitle(&escape(&if policy.supported.is_empty() {
-                tr("(not specified)")
-            } else {
-                policy.supported.clone()
-            }));
-        let key = format!("{}\\{}", tv::hive(part), policy.key);
-        imp.registry
-            .set_subtitle(&escape(&if policy.value_name.is_empty() {
-                key
-            } else {
-                format!("{key}\\{}", policy.value_name)
-            }));
-        imp.file
-            .set_subtitle(&escape(&format!("{} · {}", policy.file, policy.name)));
-        imp.help.set_label(&if policy.explain.is_empty() {
-            tr("No explanation in the template.")
-        } else {
-            policy.explain.clone()
-        });
-        let mut options = if setting.state == State::Enabled {
-            setting.options.clone()
-        } else {
-            pol::default_options(policy)
-        };
-        if setting.state == State::Enabled {
-            // An option the file does not say takes the value proposed by default.
-            for (k, v) in pol::default_options(policy) {
-                if options.get(&k).cloned().flatten().is_none() {
-                    options.insert(k, v);
-                }
-            }
-        }
-        dialog.build_options(&options);
-        let button: &gtk::CheckButton = match setting.state {
+        dialog.set_title(&form.title);
+        imp.title.set_title(&form.title);
+        imp.title.set_subtitle(&form.subtitle);
+        imp.state_group
+            .set_description(Some(&escape(&form.description)));
+        imp.supported_on.set_subtitle(&escape(&form.supported));
+        imp.registry.set_subtitle(&escape(&form.registry));
+        imp.file.set_subtitle(&escape(&form.file));
+        imp.help.set_label(&form.help);
+        dialog.build_options(&form);
+        let state = form.state;
+        let _ = imp.form.set(form);
+        let button: &gtk::CheckButton = match state {
             State::Enabled => &imp.enabled,
             State::Disabled => &imp.disabled,
             _ => &imp.not_configured,
@@ -1307,7 +924,7 @@ impl PolicyDialog {
         // Starting focus on the current state (otherwise on the selectable explanation, which
         // would be shown all selected).
         dialog.set_focus(Some(button));
-        if setting.state == State::Undetermined {
+        if state == State::Undetermined {
             imp.not_configured.set_active(false);
             imp.enabled.set_active(false);
         }
@@ -1328,49 +945,28 @@ impl PolicyDialog {
         dialog
     }
 
-    fn policy(&self) -> &Policy {
-        self.imp().policy.get().expect("set by new")
+    fn form(&self) -> &PolicyForm {
+        self.imp().form.get().expect("set by new")
     }
 
     // --- Options ----------------------------------------------------------------------------
 
-    fn build_options(&self, options: &Options) {
-        let s = self.policy().clone();
-        let mut seen = Vec::new();
-        for control in &s.presentation {
-            if control.kind == ControlKind::Static {
-                let label = gtk::Label::builder()
-                    .label(control.label.as_str())
-                    .xalign(0.0)
-                    .wrap(true)
-                    .build();
-                label.add_css_class("dim-label");
-                self.imp().options_group.add(&label);
-                continue;
-            }
-            let Some(element) = s.element(&control.ref_id) else {
-                continue;
-            };
-            seen.push(element.id.clone());
-            self.add_field(
-                element,
-                options.get(&element.id).cloned().flatten(),
-                &control.label,
-                Some(control),
-            );
-        }
-        // Options without presentation: under their identifier.
-        for element in &s.elements {
-            if !seen.contains(&element.id) {
-                self.add_field(
-                    element,
-                    options.get(&element.id).cloned().flatten(),
-                    &element.id,
-                    None,
-                );
+    fn build_options(&self, form: &PolicyForm) {
+        for item in &form.items {
+            match item {
+                OptionItem::Static(text) => {
+                    let label = gtk::Label::builder()
+                        .label(text.as_str())
+                        .xalign(0.0)
+                        .wrap(true)
+                        .build();
+                    label.add_css_class("dim-label");
+                    self.imp().options_group.add(&label);
+                }
+                OptionItem::Field(field) => self.add_field(field),
             }
         }
-        if s.elements.is_empty() {
+        if !form.has_options() {
             self.imp().options_group.set_visible(false);
         }
     }
@@ -1385,61 +981,53 @@ impl PolicyDialog {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn add_field(
-        &self,
-        e: &Element,
-        value: Option<OptionValue>,
-        label: &str,
-        control: Option<&Control>,
-    ) {
+    fn add_field(&self, field: &OptionField) {
         let imp = self.imp();
-        let trimmed = label.trim_end_matches([' ', ':']);
-        let title = escape(if trimmed.is_empty() { &e.id } else { trimmed });
+        let title = escape(&field.title);
         let changed = self.changed_callback();
-        let (row, read): (gtk::Widget, ReadOption) = match e.kind {
-            ElementKind::Boolean => {
+        let (row, read): (gtk::Widget, ReadInput) = match &field.kind {
+            FieldKind::Switch { active } => {
                 let check = adw::SwitchRow::builder()
                     .title(title.as_str())
-                    .active(matches!(value, Some(OptionValue::Bool(true))))
+                    .active(*active)
                     .build();
                 check.connect_active_notify(move |_| changed());
                 let c = check.clone();
                 (
                     check.upcast(),
-                    Box::new(move || Some(OptionValue::Bool(c.is_active()))),
+                    Box::new(move || FieldInput::Switch(c.is_active())),
                 )
             }
-            ElementKind::Decimal | ElementKind::Long => {
-                let step = control.map_or(1, |c| c.step).max(1);
+            FieldKind::Number {
+                minimum,
+                maximum,
+                step,
+                value,
+            } => {
                 #[allow(clippy::cast_precision_loss)]
                 let number =
-                    adw::SpinRow::with_range(e.minimum as f64, e.maximum as f64, step as f64);
+                    adw::SpinRow::with_range(*minimum as f64, *maximum as f64, *step as f64);
                 number.set_title(&title);
                 number.set_digits(0);
                 number.set_numeric(true);
-                if let Some(OptionValue::Int(n)) = value {
+                if let Some(n) = value {
                     #[allow(clippy::cast_precision_loss)]
-                    number.set_value(n as f64);
+                    number.set_value(*n as f64);
                 }
                 number.connect_value_notify(move |_| changed());
                 let n = number.clone();
                 #[allow(clippy::cast_possible_truncation)]
-                let read: ReadOption = Box::new(move || Some(OptionValue::Int(n.value() as i128)));
+                let read: ReadInput = Box::new(move || FieldInput::Number(n.value() as i128));
                 (number.upcast(), read)
             }
-            ElementKind::Text => {
-                let text = match &value {
-                    Some(OptionValue::Text(t)) => t.clone(),
-                    Some(OptionValue::Int(n)) => n.to_string(),
-                    _ => String::new(),
-                };
+            FieldKind::Text { text, suggestions } => {
                 let entry = adw::EntryRow::builder()
                     .title(title.as_str())
                     .text(text.as_str())
                     .build();
                 entry.connect_changed(move |_| changed());
-                if let Some(c) = control.filter(|c| !c.suggestions.is_empty()) {
-                    let strings: Vec<&str> = c.suggestions.iter().map(String::as_str).collect();
+                if !suggestions.is_empty() {
+                    let strings: Vec<&str> = suggestions.iter().map(String::as_str).collect();
                     let choice = gtk::DropDown::from_strings(&strings);
                     choice.set_valign(gtk::Align::Center);
                     choice.set_tooltip_text(Some(&tr("Suggestions")));
@@ -1456,55 +1044,31 @@ impl PolicyDialog {
                 let t = entry.clone();
                 (
                     entry.upcast(),
-                    Box::new(move || Some(OptionValue::Text(t.text().to_string()))),
+                    Box::new(move || FieldInput::Text(t.text().to_string())),
                 )
             }
-            ElementKind::Enum => {
-                let mut order: Vec<usize> = (0..e.choices.len()).collect();
-                if control.is_none_or(|c| c.sort) {
-                    order.sort_by_cached_key(|&i| e.choices.get(i).map(|c| admx::fold(&c.label)));
-                }
-                let labels: Vec<&str> = order
-                    .iter()
-                    .filter_map(|&i| e.choices.get(i).map(|c| c.label.as_str()))
-                    .collect();
+            FieldKind::Choice { labels, selected } => {
+                let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
                 let combo = adw::ComboRow::builder()
                     .title(title.as_str())
                     .model(&gtk::StringList::new(&labels))
                     .build();
-                let selected = match value {
-                    Some(OptionValue::Int(i)) => usize::try_from(i)
-                        .ok()
-                        .and_then(|i| order.iter().position(|&o| o == i))
+                combo.set_selected(
+                    selected
                         .and_then(|p| u32::try_from(p).ok())
                         .unwrap_or(gtk::INVALID_LIST_POSITION),
-                    _ => gtk::INVALID_LIST_POSITION,
-                };
-                combo.set_selected(selected);
+                );
                 combo.connect_selected_notify(move |_| changed());
                 let c = combo.clone();
-                let read: ReadOption = Box::new(move || {
-                    let rank = usize::try_from(c.selected()).ok()?;
-                    order
-                        .get(rank)
-                        .and_then(|&o| i128::try_from(o).ok())
-                        .map(OptionValue::Int)
-                });
+                let read: ReadInput =
+                    Box::new(move || FieldInput::Choice(usize::try_from(c.selected()).ok()));
                 (combo.upcast(), read)
             }
-            ElementKind::List | ElementKind::MultiText => {
+            FieldKind::Lines { hint, text, .. } => {
                 // One value per line.
-                let explicit = e.kind == ElementKind::List && e.explicit;
                 let header = adw::ActionRow::builder()
                     .title(title.as_str())
-                    .subtitle(
-                        if explicit {
-                            tr("One “name = value” line per entry")
-                        } else {
-                            tr("One value per line")
-                        }
-                        .as_str(),
-                    )
+                    .subtitle(hint.as_str())
                     .build();
                 let view = gtk::TextView::builder()
                     .top_margin(6)
@@ -1514,22 +1078,8 @@ impl PolicyDialog {
                     .accepts_tab(false)
                     .build();
                 view.add_css_class("monospace");
-                let name = label.trim_end_matches([' ', ':']);
-                view.update_property(&[gtk::accessible::Property::Label(if name.is_empty() {
-                    &e.id
-                } else {
-                    name
-                })]);
-                let text = match &value {
-                    Some(OptionValue::Pairs(p)) => p
-                        .iter()
-                        .map(|(n, v)| format!("{n} = {v}"))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    Some(OptionValue::Texts(t)) => t.join("\n"),
-                    _ => String::new(),
-                };
-                view.buffer().set_text(&text);
+                view.update_property(&[gtk::accessible::Property::Label(&field.title)]);
+                view.buffer().set_text(text);
                 view.buffer().connect_changed(move |_| changed());
                 let frame = gtk::Frame::builder()
                     .child(
@@ -1548,24 +1098,15 @@ impl PolicyDialog {
                 column.append(&list);
                 column.append(&frame);
                 imp.options_group.add(&column);
-                let read: ReadOption = Box::new(move || {
-                    let lines = text_lines(&view);
-                    Some(if explicit {
-                        OptionValue::Pairs(
-                            lines
-                                .iter()
-                                .map(|l| {
-                                    let (n, v) = l.split_once('=').unwrap_or((l, ""));
-                                    (n.trim().to_owned(), v.trim().to_owned())
-                                })
-                                .collect(),
-                        )
-                    } else {
-                        OptionValue::Texts(lines.iter().map(|l| l.trim().to_owned()).collect())
-                    })
+                let read: ReadInput = Box::new(move || {
+                    let buffer = view.buffer();
+                    FieldInput::Lines(
+                        buffer
+                            .text(&buffer.start_iter(), &buffer.end_iter(), false)
+                            .to_string(),
+                    )
                 });
                 imp.fields.borrow_mut().push(Field {
-                    element: e.clone(),
                     row: frame.upcast(),
                     read,
                 });
@@ -1573,19 +1114,16 @@ impl PolicyDialog {
             }
         };
         imp.options_group.add(&row);
-        imp.fields.borrow_mut().push(Field {
-            element: e.clone(),
-            row,
-            read,
-        });
+        imp.fields.borrow_mut().push(Field { row, read });
     }
 
-    fn options(&self) -> Options {
+    /// What the controls of the options hold, in the order of the sheet.
+    fn inputs(&self) -> Vec<FieldInput> {
         self.imp()
             .fields
             .borrow()
             .iter()
-            .map(|f| (f.element.id.clone(), (f.read)()))
+            .map(|f| (f.read)())
             .collect()
     }
 
@@ -1609,46 +1147,29 @@ impl PolicyDialog {
         if !imp.ready.get() {
             return false;
         }
-        let state = self.state();
-        imp.options_group
-            .set_sensitive(state == Some(State::Enabled));
-        let errors = if state == Some(State::Enabled) {
-            pol::validate(self.policy(), &self.options())
-        } else {
-            std::collections::BTreeMap::new()
-        };
-        let mut texts = Vec::new();
-        for f in imp.fields.borrow().iter() {
-            let error = errors.get(&f.element.id).map(tv::option_error_text);
+        let check = self.form().check(self.state(), &self.inputs());
+        imp.options_group.set_sensitive(check.options_sensitive);
+        for (f, error) in imp.fields.borrow().iter().zip(&check.errors) {
             f.error(error.as_deref());
-            if let Some(error) = error {
-                texts.push(format!(
-                    "{} : {error}",
-                    tv::element_label(self.policy(), &f.element)
-                ));
-            }
         }
-        let description = (!texts.is_empty()).then(|| escape(&texts.join("\n")));
+        let description = check.description.as_deref().map(escape);
         imp.options_group.set_description(description.as_deref());
-        imp.apply_button
-            .set_sensitive(errors.is_empty() && state.is_some() && imp.refusal.borrow().is_none());
-        errors.is_empty()
+        imp.apply_button.set_sensitive(check.can_apply);
+        check.valid
     }
 
     fn apply(&self) {
-        let Some(state) = self.state() else { return };
-        if !self.validate() || self.imp().refusal.borrow().is_some() {
+        let state = self.state();
+        if state.is_none() || !self.validate() {
             return;
         }
-        let options = if state == State::Enabled {
-            self.options()
-        } else {
-            Options::new()
+        let Some(setting) = self.form().setting(state, &self.inputs()) else {
+            return;
         };
         let apply = self.imp().apply.take();
         self.close();
         if let Some(apply) = apply {
-            apply(Setting { state, options });
+            apply(setting);
         }
     }
 
@@ -1820,18 +1341,12 @@ impl RawDialog {
     }
 
     fn part(&self) -> Part {
-        usize::try_from(self.imp().part_combo.selected())
-            .ok()
-            .and_then(|i| tv::PARTS.get(i).copied())
-            .unwrap_or(Part::Computer)
+        tv::part_at(usize::try_from(self.imp().part_combo.selected()).ok())
     }
 
     fn form(&self) -> RawForm {
         let imp = self.imp();
-        let rtype = usize::try_from(imp.type_combo.selected())
-            .ok()
-            .and_then(|i| tv::RAW_TYPES.get(i).copied())
-            .unwrap_or(rp::REG_SZ);
+        let rtype = tv::raw_type_at(usize::try_from(imp.type_combo.selected()).ok());
         let data = if rtype == rp::REG_MULTI_SZ {
             let buffer = imp.multi_text.buffer();
             buffer
@@ -1841,10 +1356,7 @@ impl RawDialog {
             imp.data_entry.text().to_string()
         };
         RawForm {
-            action: usize::try_from(imp.action_combo.selected())
-                .ok()
-                .and_then(|i| tv::RAW_ACTIONS.get(i).copied())
-                .unwrap_or(RawAction::Set),
+            action: tv::raw_action_at(usize::try_from(imp.action_combo.selected()).ok()),
             key: imp.key_entry.text().to_string(),
             name: imp.name_entry.text().to_string(),
             rtype,
@@ -1853,18 +1365,13 @@ impl RawDialog {
         }
     }
 
-    fn errors(&self) -> std::collections::BTreeMap<&'static str, String> {
-        let mut errors = tv::validate_raw(&self.form());
-        let refusal = self
-            .imp()
+    /// Reason to refuse the part chosen, else `None`.
+    fn refusal(&self) -> Option<String> {
+        self.imp()
             .refuse
             .borrow()
             .as_ref()
-            .and_then(|r| r(self.part()));
-        if let Some(r) = refusal {
-            errors.insert("partie", r);
-        }
-        errors
+            .and_then(|r| r(self.part()))
     }
 
     fn changed(&self) {
@@ -1873,16 +1380,14 @@ impl RawDialog {
             return;
         }
         let form = self.form();
-        let set = form.action == RawAction::Set;
+        let layout = tv::raw_layout(&form);
         let multiple = form.rtype == rp::REG_MULTI_SZ;
-        imp.name_entry
-            .set_visible(form.action != RawAction::DeleteAll);
-        imp.type_combo.set_visible(set);
-        imp.data_entry.set_visible(set && !multiple);
-        imp.multiple_group.set_visible(set && multiple);
-        imp.decimal_switch
-            .set_visible(set && (form.rtype == rp::REG_DWORD || form.rtype == rp::REG_QWORD));
-        let errors = self.errors();
+        imp.name_entry.set_visible(layout.name);
+        imp.type_combo.set_visible(layout.rtype);
+        imp.data_entry.set_visible(layout.data);
+        imp.multiple_group.set_visible(layout.multiple);
+        imp.decimal_switch.set_visible(layout.decimal);
+        let check = tv::check_raw(&form, self.refusal());
         let fields: [(&str, gtk::Widget); 4] = [
             ("partie", imp.part_combo.clone().upcast()),
             ("cle", imp.key_entry.clone().upcast()),
@@ -1897,24 +1402,15 @@ impl RawDialog {
             ),
         ];
         for (name, widget) in fields {
-            if errors.contains_key(name) {
+            if check.errors.contains_key(name) {
                 widget.add_css_class("error");
             } else {
                 widget.remove_css_class("error");
             }
         }
-        // In the order of the Python dictionary: part last.
-        let mut texts: Vec<&str> = ["cle", "nom", "type", "donnees"]
-            .iter()
-            .filter_map(|k| errors.get(k).map(String::as_str))
-            .collect();
-        if let Some(p) = errors.get("partie") {
-            texts.push(p);
-        }
-        let text = texts.join("\n");
-        imp.message.set_label(&text);
-        imp.message.set_visible(!text.is_empty());
-        imp.apply_button.set_sensitive(errors.is_empty());
+        imp.message.set_label(&check.message);
+        imp.message.set_visible(!check.message.is_empty());
+        imp.apply_button.set_sensitive(check.can_apply);
     }
 
     /// « Decimal » switched: the integer typed is written again in the other base.
@@ -1930,10 +1426,12 @@ impl RawDialog {
     }
 
     fn apply(&self) {
-        if !self.errors().is_empty() {
+        let form = self.form();
+        let refusal = self.refusal();
+        if !tv::check_raw(&form, refusal.clone()).can_apply {
             return;
         }
-        let Ok(entry) = tv::raw_entry(&self.form()) else {
+        let Some(entry) = tv::checked_entry(&form, refusal.as_deref()) else {
             return;
         };
         let part = self.part();

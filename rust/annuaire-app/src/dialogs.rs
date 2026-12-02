@@ -7,25 +7,14 @@
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use annuaire_core::kerberos::{self, PrincipalError, Ticket, TicketError, TicketErrorKind};
-use annuaire_core::profile::{self, FingerprintError, Mode, Profile};
-use annuaire_core::srv::{self, ResolvConf, SrvError};
+use annuaire_core::kerberos::{self, Ticket};
+use annuaire_core::profile::{Mode, Profile};
 use annuaire_core::storage;
+use annuaire_views::profile_form::{self as pf, ProfileForm, capitalized, ticket_message};
 use gtk::{gio, glib};
 
-use crate::i18n::{fill, tr};
+use crate::i18n::tr;
 use crate::settings::ProfileStore;
-use crate::texts;
-
-const MODES: [Mode; 3] = [Mode::Sealed, Mode::Ldaps, Mode::StartTls];
-
-/// What a banner shows: the message with its first letter in upper case (`_erreur`).
-fn capitalized(text: &str) -> String {
-    let mut chars = text.chars();
-    chars.next().map_or_else(String::new, |first| {
-        first.to_uppercase().chain(chars).collect()
-    })
-}
 
 fn show_error(banner: &adw::Banner, text: Option<&str>) {
     let text = text.unwrap_or("");
@@ -33,82 +22,16 @@ fn show_error(banner: &adw::Banner, text: Option<&str>) {
     banner.set_revealed(!text.is_empty());
 }
 
-fn srv_message(error: &SrvError, domain: &str) -> String {
-    match error {
-        SrvError::NotFound { .. } => fill(
-            &tr("No domain controller found for “{domaine}”."),
-            &[("domaine", domain)],
-        ),
-        SrvError::Unreachable { .. } => tr("This computer's DNS server is not responding."),
-    }
-}
-
-fn fingerprint_message(error: &FingerprintError) -> String {
-    match error {
-        FingerprintError::NoCertificate => tr("no PEM certificate"),
-        FingerprintError::Unreadable => tr("unreadable PEM certificate"),
-    }
-}
-
-fn principal_message(error: &PrincipalError) -> String {
-    match error {
-        PrincipalError::Invalid => tr("Invalid user name: “user” or “user@REALM”."),
-        PrincipalError::ForbiddenCharacter => {
-            tr("The user name contains a character that is not allowed.")
-        }
-        PrincipalError::NoRealm => tr("Specify the realm: “user@REALM”."),
-        PrincipalError::InvalidRealm(realm) => {
-            fill(&tr("Invalid realm: {royaume}."), &[("royaume", realm)])
-        }
-    }
-}
-
-/// Message of a failure to obtain a ticket (`traduire_gss`, `obtenir_ticket`).
-pub fn ticket_message(error: &TicketError, principal: &str) -> String {
-    let realm = principal.rsplit_once('@').map_or("", |(_, r)| r);
-    let fields = [("principal", principal), ("royaume", realm)];
-    // Each message is written out for xgettext: `tr` takes literal strings.
-    let text = match error.kind {
-        TicketErrorKind::PasswordRefused => tr("Password rejected for {principal}."),
-        TicketErrorKind::UnknownAccount => tr("The account {principal} is unknown to the domain."),
-        TicketErrorKind::PasswordExpired => {
-            tr("The password of {principal} has expired: it must be changed first.")
-        }
-        TicketErrorKind::Revoked => {
-            tr("The account {principal} is disabled, locked out or expired.")
-        }
-        TicketErrorKind::ClockSkew => {
-            tr("The clocks of this computer and of the domain controller differ too much.")
-        }
-        TicketErrorKind::NoKdc => tr("No Kerberos server responds for the realm {royaume}."),
-        TicketErrorKind::Other => tr("Unable to obtain a Kerberos ticket."),
-        TicketErrorKind::NotStored => {
-            tr("The ticket was obtained but could not be stored in the Kerberos cache.")
-        }
-        TicketErrorKind::NotReadable => {
-            tr("The ticket was obtained but cannot be read from the Kerberos cache.")
-        }
-    };
-    fill(&text, &fields)
-}
-
 /// Replaces the proposed DCs after the automatic choice; keeps the chosen DC, even when the
 /// DNS no longer announces it (`_proposer_dcs`).
 fn propose_dcs(choice: &adw::ComboRow, list: &gtk::StringList, dcs: &[String]) {
     let selected = choice.selected();
     let chosen = list.string(selected).map(|s| s.to_string());
-    let names: Vec<&str> = dcs.iter().map(String::as_str).collect();
+    let proposed = pf::proposed_dcs(selected as usize, chosen.as_deref(), dcs);
+    let names: Vec<&str> = proposed.names.iter().map(String::as_str).collect();
     list.splice(1, list.n_items().saturating_sub(1), &names);
-    let position = chosen
-        .as_deref()
-        .and_then(|c| dcs.iter().position(|d| d == c));
-    if let Some(i) = position {
-        choice.set_selected(u32::try_from(i + 1).unwrap_or(0));
-    } else if selected != 0 {
-        if let Some(chosen) = chosen.filter(|c| !c.is_empty()) {
-            list.append(&chosen);
-            choice.set_selected(u32::try_from(dcs.len() + 1).unwrap_or(0));
-        }
+    if let Some(position) = proposed.selected {
+        choice.set_selected(u32::try_from(position).unwrap_or(0));
     }
 }
 
@@ -242,7 +165,10 @@ impl ProfileDialog {
                 imp.write_dc_list.append(dc);
                 imp.write_dc_combo.set_selected(1);
             }
-            let mode = MODES.iter().position(|&m| m == profile.mode).unwrap_or(0);
+            let mode = pf::MODES
+                .iter()
+                .position(|&m| m == profile.mode)
+                .unwrap_or(0);
             imp.mode_combo
                 .set_selected(u32::try_from(mode).unwrap_or(0));
             dialog.choose_ca_file(
@@ -260,26 +186,23 @@ impl ProfileDialog {
     }
 
     fn selected_mode(&self) -> Mode {
-        let index = usize::try_from(self.imp().mode_combo.selected()).unwrap_or(0);
-        MODES.get(index).copied().unwrap_or(Mode::Sealed)
+        pf::mode_at(usize::try_from(self.imp().mode_combo.selected()).unwrap_or(0))
     }
 
     /// Looks the DCs of the domain up in the DNS (SRV), off the interface thread.
     fn discover(&self) {
         let imp = self.imp();
-        let domain = imp.domain_entry.text().trim().to_lowercase();
-        if domain.is_empty() {
+        let Some(domain) = pf::domain_typed(&imp.domain_entry.text()) else {
             return;
-        }
+        };
         imp.searched.replace(domain.clone());
         imp.discovery_spinner.set_visible(true);
         imp.discovery_spinner.set_spinning(true);
-        imp.discovery_row.set_subtitle(&tr("Looking up DNS…"));
+        imp.discovery_row.set_subtitle(&pf::looking_up());
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
             let asked = domain.clone();
-            let found =
-                gio::spawn_blocking(move || srv::find_dcs(&ResolvConf::system(), &asked)).await;
+            let found = gio::spawn_blocking(move || pf::find_dcs(&asked)).await;
             let Some(dialog) = weak.upgrade() else { return };
             let imp = dialog.imp();
             if *imp.searched.borrow() != domain {
@@ -287,17 +210,15 @@ impl ProfileDialog {
             }
             imp.discovery_spinner.set_visible(false);
             imp.discovery_spinner.set_spinning(false);
-            match found {
-                Ok(Ok(records)) => {
-                    let dcs: Vec<String> = records.into_iter().map(|r| r.target).collect();
-                    imp.discovery_row.set_subtitle(&dcs.join(", "));
-                    propose_dcs(&imp.dc_combo, &imp.dc_list, &dcs);
-                    propose_dcs(&imp.write_dc_combo, &imp.write_dc_list, &dcs);
-                }
-                Ok(Err(error)) => imp
-                    .discovery_row
-                    .set_subtitle(&srv_message(&error, &domain)),
-                Err(_) => imp.discovery_row.set_subtitle(""),
+            let Ok(found) = found else {
+                imp.discovery_row.set_subtitle("");
+                return;
+            };
+            let discovery = pf::discovery(found, &domain);
+            imp.discovery_row.set_subtitle(&discovery.subtitle);
+            if let Some(dcs) = &discovery.dcs {
+                propose_dcs(&imp.dc_combo, &imp.dc_list, dcs);
+                propose_dcs(&imp.write_dc_combo, &imp.write_dc_list, dcs);
             }
         });
     }
@@ -312,21 +233,9 @@ impl ProfileDialog {
         glib::spawn_future_local(async move {
             let read = gio::File::for_path(&path).load_contents_future().await;
             let Some(dialog) = weak.upgrade() else { return };
-            let fingerprint =
-                read.map_err(|e| e.message().to_owned())
-                    .and_then(|(content, _etag)| {
-                        profile::certificate_fingerprint(&content)
-                            .map_err(|e| fingerprint_message(&e))
-                    });
-            let subtitle = match fingerprint {
-                Ok(fingerprint) => fill(
-                    &tr("{chemin}\nSHA-256: {empreinte}"),
-                    &[("chemin", &path), ("empreinte", &fingerprint)],
-                ),
-                Err(error) => fill(
-                    &tr("{chemin}\nUnreadable certificate: {erreur}"),
-                    &[("chemin", &path), ("erreur", &error)],
-                ),
+            let subtitle = match &read {
+                Ok((content, _etag)) => pf::ca_subtitle(&path, Ok(content)),
+                Err(e) => pf::ca_subtitle(&path, Err(e.message().to_owned())),
             };
             dialog.imp().ca_row.set_subtitle(&subtitle);
         });
@@ -341,7 +250,7 @@ impl ProfileDialog {
 
     fn choose_ca(&self) {
         let files = gtk::FileDialog::builder()
-            .title(tr("Certificate of the domain CA"))
+            .title(pf::ca_chooser_title())
             .modal(true)
             .build();
         let root = self.root().and_downcast::<gtk::Window>();
@@ -358,7 +267,6 @@ impl ProfileDialog {
     fn validate(&self) {
         let imp = self.imp();
         let Some(store) = imp.store.get() else { return };
-        let domain = imp.domain_entry.text().trim().to_lowercase();
         let chosen = |choice: &adw::ComboRow, list: &gtk::StringList| {
             let selected = choice.selected();
             (selected > 0)
@@ -366,40 +274,24 @@ impl ProfileDialog {
                 .flatten()
                 .map(|s| s.to_string())
         };
-        let mode = self.selected_mode();
-        let profile = Profile {
-            domain: domain.clone(),
+        let form = ProfileForm {
+            domain: imp.domain_entry.text().to_string(),
             preferred_dc: chosen(&imp.dc_combo, &imp.dc_list),
-            mode,
-            ca: if mode.tls() {
-                imp.ca.borrow().clone().map(Into::into)
-            } else {
-                None
-            },
+            mode: usize::try_from(imp.mode_combo.selected()).unwrap_or(0),
+            ca: imp.ca.borrow().clone(),
             read_only: imp.read_only_switch.is_active(),
             write_dc: chosen(&imp.write_dc_combo, &imp.write_dc_list),
             cache: imp.cache_switch.is_active(),
             smb2_signing: imp.smb2_switch.is_active(),
-            // Not edited here: kept as the « Shares » window left them.
-            file_servers: imp
-                .origin
-                .borrow()
-                .as_ref()
-                .map(|p| p.file_servers.clone())
-                .unwrap_or_default(),
         };
-        if let Err(error) = profile.validate() {
-            show_error(&imp.message, Some(&texts::profile_error(&error)));
-            return;
-        }
-        if imp.origin.borrow().is_none() && store.list().iter().any(|p| p.domain == domain) {
-            let text = fill(
-                &tr("A profile already exists for {domaine}."),
-                &[("domaine", &domain)],
-            );
-            show_error(&imp.message, Some(&text));
-            return;
-        }
+        let existing: Vec<String> = store.list().into_iter().map(|p| p.domain).collect();
+        let profile = match form.profile(imp.origin.borrow().as_ref(), &existing) {
+            Ok(profile) => profile,
+            Err(problem) => {
+                show_error(&imp.message, Some(&problem));
+                return;
+            }
+        };
         store.save(&profile);
         if !profile.cache {
             // No more copy on this computer (JC.4).
@@ -496,8 +388,7 @@ impl TicketDialog {
         let imp = dialog.imp();
         imp.account_entry.set_text(account);
         if let Some(realm) = &realm {
-            imp.group
-                .set_title(&fill(&tr("Realm {royaume}"), &[("royaume", realm)]));
+            imp.group.set_title(&pf::realm_title(realm));
         }
         *imp.realm.borrow_mut() = realm;
         *imp.obtained.borrow_mut() = Some(obtained);
@@ -530,20 +421,21 @@ impl TicketDialog {
     fn obtain(&self) {
         let imp = self.imp();
         let realm = imp.realm.borrow().clone();
-        let principal =
-            match kerberos::principal_from_input(&imp.account_entry.text(), realm.as_deref()) {
-                Ok(p) => p,
-                Err(e) => {
-                    show_error(&imp.message, Some(&principal_message(&e)));
-                    return;
-                }
-            };
         let mut password = imp.password_entry.text().as_bytes().to_vec();
+        let request = pf::ticket_request(
+            &imp.account_entry.text(),
+            realm.as_deref(),
+            !password.is_empty(),
+        );
+        let principal = match request {
+            Ok(principal) => principal,
+            Err(problem) => {
+                // The password typed stays in its field while the account is corrected.
+                show_error(&imp.message, Some(&problem));
+                return;
+            }
+        };
         imp.password_entry.set_text("");
-        if password.is_empty() {
-            show_error(&imp.message, Some(&tr("Enter the password.")));
-            return;
-        }
         show_error(&imp.message, None);
         self.busy(true);
         let weak = self.downgrade();
@@ -566,10 +458,7 @@ impl TicketDialog {
                     let field: gtk::Widget = imp.password_entry.get().upcast();
                     dialog.set_focus(Some(&field));
                 }
-                Err(_) => show_error(
-                    &imp.message,
-                    Some(&tr("Unable to obtain a Kerberos ticket.")),
-                ),
+                Err(_) => show_error(&imp.message, Some(&pf::ticket_failed())),
             }
         });
     }
@@ -577,6 +466,8 @@ impl TicketDialog {
 
 #[cfg(test)]
 mod tests {
+    use annuaire_core::kerberos::{TicketError, TicketErrorKind};
+
     use super::*;
 
     #[test]

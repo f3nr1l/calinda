@@ -1,3 +1,13 @@
+calinda (1.5.2-1) resolute; urgency=medium
+
+  * Corrigé : « Nouvel utilisateur » et « Nouveau contact » fermaient
+    l'application à la première lettre saisie.
+  * Corrigé : sécurité et contenu d'un objet tout juste créé lus sur le
+    contrôleur des écritures ; bandeau SYSVOL d'un contrôleur injoignable.
+  * Présentation et logique des écrans sorties de GTK (annuaire-views).
+
+ -- René Onier <f3nr1l@me.com>  Tue, 01 Dec 2026 20:00:00 -0400
+
 calinda (1.5.0-1) resolute; urgency=medium
 
   * Lecture du mot de passe LAPS chiffré (msLAPS-EncryptedPassword) : DCE/RPC

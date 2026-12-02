@@ -5,7 +5,7 @@
 
 [workspace]
 resolver = "3"
-members = ["annuaire-codecs", "annuaire-core", "annuaire-app"]
+members = ["annuaire-codecs", "annuaire-core", "annuaire-views", "annuaire-app"]
 # Patched copies of published crates (see vendor/README.md): not members.
 exclude = ["vendor"]
 

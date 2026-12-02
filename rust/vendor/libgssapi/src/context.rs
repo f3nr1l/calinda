@@ -16,10 +16,55 @@ use libgssapi_sys::{
     GSS_C_QOP_DEFAULT, GSS_C_REPLAY_FLAG, GSS_C_SEQUENCE_FLAG, GSS_C_TRANS_FLAG,
     GSS_S_COMPLETE, _GSS_C_INDEFINITE, _GSS_S_CONTINUE_NEEDED,
 };
-#[cfg(feature = "iov")]
+#[cfg(all(feature = "iov", not(apple_gss)))]
 use libgssapi_sys::{
     gss_iov_buffer_desc, gss_unwrap_iov, gss_wrap_iov, gss_wrap_iov_length,
 };
+#[cfg(all(feature = "iov", apple_gss))]
+use apple_iov::{gss_unwrap_iov, gss_wrap_iov, gss_wrap_iov_length};
+#[cfg(all(feature = "iov", apple_gss))]
+use libgssapi_sys::gss_iov_buffer_desc;
+
+/// GSS.framework has the IOV calls of Heimdal, but its public headers do not declare them
+/// (the types and the buffer constants are there): the library exports them under the
+/// `__ApplePrivate_` prefix. Same signatures as MIT and Heimdal.
+#[cfg(all(feature = "iov", apple_gss))]
+mod apple_iov {
+    use libgssapi_sys::{gss_ctx_id_t, gss_iov_buffer_desc, gss_qop_t, OM_uint32};
+    use std::os::raw::c_int;
+
+    extern "C" {
+        #[link_name = "__ApplePrivate_gss_wrap_iov"]
+        pub fn gss_wrap_iov(
+            minor_status: *mut OM_uint32,
+            context_handle: gss_ctx_id_t,
+            conf_req_flag: c_int,
+            qop_req: gss_qop_t,
+            conf_state: *mut c_int,
+            iov: *mut gss_iov_buffer_desc,
+            iov_count: c_int,
+        ) -> OM_uint32;
+        #[link_name = "__ApplePrivate_gss_unwrap_iov"]
+        pub fn gss_unwrap_iov(
+            minor_status: *mut OM_uint32,
+            context_handle: gss_ctx_id_t,
+            conf_state: *mut c_int,
+            qop_state: *mut gss_qop_t,
+            iov: *mut gss_iov_buffer_desc,
+            iov_count: c_int,
+        ) -> OM_uint32;
+        #[link_name = "__ApplePrivate_gss_wrap_iov_length"]
+        pub fn gss_wrap_iov_length(
+            minor_status: *mut OM_uint32,
+            context_handle: gss_ctx_id_t,
+            conf_req_flag: c_int,
+            qop_req: gss_qop_t,
+            conf_state: *mut c_int,
+            iov: *mut gss_iov_buffer_desc,
+            iov_count: c_int,
+        ) -> OM_uint32;
+    }
+}
 use libgssapi_sys::{gss_buffer_set_t, gss_inquire_sec_context_by_oid, gss_release_buffer_set};
 use std::{ffi, os::raw::c_int, ptr, time::Duration};
 

@@ -27,14 +27,13 @@ use adw::prelude::*;
 use adw::subclass::prelude::*;
 use annuaire_core::changes::Report;
 use annuaire_core::gpo::Part;
-use annuaire_core::gpo_content::{self as gc, ContentChange, Work};
-use annuaire_core::gpo_write::GpoError;
 use gtk::{gio, glib};
 
-use crate::catalog::AppCatalog;
-use crate::gpo::gpo_error_message;
-use crate::gpo_editor_views::{self as ev, Anchor, ContentFile, EditorNode, Modification};
-use crate::i18n::{fill, tr};
+use crate::gpo_editor_views::{
+    self as ev, Anchor, ContentFile, EditorModel, EditorNode, Modification,
+};
+pub use crate::gpo_editor_views::{EditedGpo, prepare_write, read_contents};
+use crate::i18n::tr;
 use crate::scope::TemplateScope;
 use crate::writes::{self, Options, WriteContext};
 
@@ -62,14 +61,6 @@ pub trait Section {
     fn focus_search(&self, _page: &gtk::Widget) -> bool {
         false
     }
-}
-
-/// What the editor shows of the GPO: its DN, its GUID, its name.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EditedGpo {
-    pub dn: String,
-    pub guid: String,
-    pub name: String,
 }
 
 // --- A node of the tree ------------------------------------------------------------------------
@@ -177,14 +168,12 @@ mod imp {
         pub toasts: TemplateChild<adw::ToastOverlay>,
         pub gpo: OnceCell<EditedGpo>,
         pub sections: RefCell<Vec<Rc<dyn Section>>>,
-        pub contents: RefCell<HashMap<ContentFile, Option<Vec<u8>>>>,
-        pub roots: RefCell<Vec<EditorNode>>,
+        /// What is read, the tree and the generation of the readings (`gpo_editor_views`).
+        pub model: RefCell<EditorModel>,
         pub pages: RefCell<Vec<(gtk::Widget, String)>>,
         pub folder_keys: RefCell<Vec<String>>,
-        pub generation: Cell<u64>,
         pub actions: RefCell<HashMap<&'static str, gio::SimpleAction>>,
         pub after_write: RefCell<Option<AfterWrite>>,
-        pub close_anyway: Cell<bool>,
         /// Instant of the last reading asked, and of its end (measures of the trials).
         pub asked_at: Cell<Option<Instant>>,
         pub read_at: Cell<Option<Instant>>,
@@ -231,16 +220,14 @@ mod imp {
         /// Closing with a draft: asked first (`_fermeture`).
         fn close_request(&self) -> glib::Propagation {
             let obj = self.obj();
-            if obj.modifications().is_empty() || self.close_anyway.get() {
-                self.generation.set(self.generation.get() + 1);
+            let draft = !obj.modifications().is_empty();
+            if self.model.borrow_mut().close(draft) {
                 return self.parent_close_request();
             }
-            let alert = adw::AlertDialog::new(
-                Some(&tr("Discard the changes?")),
-                Some(&tr("The changes to this GPO have not been saved.")),
-            );
-            alert.add_response("rester", &tr("Continue"));
-            alert.add_response("fermer", &tr("Discard"));
+            let question = ev::close_confirmation();
+            let alert = adw::AlertDialog::new(Some(&question.title), Some(&question.body));
+            alert.add_response("rester", &question.cancel);
+            alert.add_response("fermer", &question.confirm);
             alert.set_response_appearance("fermer", adw::ResponseAppearance::Destructive);
             alert.set_default_response(Some("rester"));
             let weak = obj.downgrade();
@@ -248,7 +235,7 @@ mod imp {
                 if response == "fermer"
                     && let Some(editor) = weak.upgrade()
                 {
-                    editor.imp().close_anyway.set(true);
+                    editor.imp().model.borrow_mut().close_anyway();
                     editor.close();
                 }
             });
@@ -279,7 +266,7 @@ impl GpoEditor {
             .property("transient-for", parent)
             .build();
         let imp = editor.imp();
-        editor.set_title(Some(&fill(&tr("Edit “{nom}”"), &[("nom", &gpo.name)])));
+        editor.set_title(Some(&ev::editor_title(&gpo)));
         imp.gpo_title.set_title(&gpo.name);
         imp.gpo_title.set_subtitle(&gpo.guid);
         let _ = imp.gpo.set(gpo);
@@ -312,17 +299,15 @@ impl GpoEditor {
     /// The draft of a section changed: bar at the bottom and actions (`modifie`).
     pub fn changed(&self) {
         let imp = self.imp();
-        let modifications = self.modifications();
-        imp.draft_summary
-            .set_label(&ev::changes_summary(&modifications));
-        imp.draft_bar.set_revealed(!modifications.is_empty());
-        let read_only = self.read_only();
+        let draft = ev::draft_state(&self.modifications(), self.read_only());
+        imp.draft_summary.set_label(&draft.summary);
+        imp.draft_bar.set_revealed(draft.revealed);
         let actions = imp.actions.borrow();
         if let Some(a) = actions.get("enregistrer") {
-            a.set_enabled(!modifications.is_empty() && !read_only);
+            a.set_enabled(draft.can_save);
         }
         if let Some(a) = actions.get("abandonner") {
-            a.set_enabled(!modifications.is_empty());
+            a.set_enabled(draft.can_discard);
         }
     }
 
@@ -427,11 +412,9 @@ impl GpoEditor {
         if focus(imp.stack.visible_child()) {
             return;
         }
-        let part = self
-            .chosen_node()
-            .and_then(|n| ev::part_of(&n.key, &imp.roots.borrow()))
-            .unwrap_or(Part::Computer);
-        self.choose(&ev::anchor_key(part, Anchor::Templates));
+        let chosen = self.chosen_node().map(|n| n.key);
+        let key = imp.model.borrow().search_key(chosen.as_deref());
+        self.choose(&key);
         focus(imp.stack.visible_child());
     }
 
@@ -461,12 +444,10 @@ impl GpoEditor {
             self.reload();
             return;
         }
-        let alert = adw::AlertDialog::new(
-            Some(&tr("Reload the GPO?")),
-            Some(&tr("Unsaved changes will be discarded.")),
-        );
-        alert.add_response("non", &tr("Cancel"));
-        alert.add_response("oui", &tr("Read Again"));
+        let question = ev::reload_confirmation();
+        let alert = adw::AlertDialog::new(Some(&question.title), Some(&question.body));
+        alert.add_response("non", &question.cancel);
+        alert.add_response("oui", &question.confirm);
         alert.set_response_appearance("oui", adw::ResponseAppearance::Destructive);
         let weak = self.downgrade();
         alert.connect_response(None, move |_, response| {
@@ -489,25 +470,16 @@ impl GpoEditor {
     }
 
     fn save(&self) {
-        let modifications = self.modifications();
-        if modifications.is_empty() {
-            return;
-        }
-        let Some(context) = self.context() else {
-            writes::show_error(self, &tr("Cannot write"), &tr("No domain is open."), "");
-            return;
+        let context = self.context();
+        let modifications = match ev::save(self.modifications(), context.is_some()) {
+            ev::Save::Nothing => return,
+            ev::Save::Refused(refusal) => {
+                writes::show_error(self, &refusal.title, &refusal.message, "");
+                return;
+            }
+            ev::Save::Prepare(modifications) => modifications,
         };
-        let mut files: Vec<&ContentFile> = modifications.iter().map(|m| &m.file).collect();
-        files.sort_by(|a, b| (a.part == Part::User, &a.path).cmp(&(b.part == Part::User, &b.path)));
-        if files.windows(2).any(|w| w.first() == w.get(1)) {
-            writes::show_error(
-                self,
-                &tr("Cannot write"),
-                &tr("Two sections of the editor change the same file."),
-                "",
-            );
-            return;
-        }
+        let Some(context) = context else { return };
         let (connection, dn) = (context.connection.clone(), self.gpo().dn.clone());
         let domain = context.profile.domain.clone();
         let weak = self.downgrade();
@@ -520,8 +492,8 @@ impl GpoEditor {
                     writes::propose(&editor, changeset, Options::default());
                 }
                 Ok(Err(error)) => {
-                    let (message, detail) = gpo_error_message(&error, &domain);
-                    writes::show_error(&editor, &tr("GPO not changed"), &message, &detail);
+                    let (title, message, detail) = ev::save_failure(&error, &domain);
+                    writes::show_error(&editor, &title, &message, &detail);
                 }
                 Err(_) => {}
             }
@@ -547,20 +519,14 @@ impl GpoEditor {
             imp.tree_stack.set_visible_child_name("erreur");
             return;
         };
-        imp.generation.set(imp.generation.get() + 1);
-        let generation = imp.generation.get();
+        let generation = imp.model.borrow_mut().begin_reload();
         imp.asked_at.set(Some(Instant::now()));
         imp.read_at.set(None);
         if imp.tree_selection.model().is_none() {
             imp.tree_stack.set_visible_child_name("chargement");
         }
         let sections = imp.sections.borrow().clone();
-        let mut files: Vec<ContentFile> = Vec::new();
-        for f in sections.iter().flat_map(|s| s.files()) {
-            if !files.contains(&f) {
-                files.push(f);
-            }
-        }
+        let files = ev::files_to_read(sections.iter().flat_map(|s| s.files()));
         let (connection, dn) = (context.connection.clone(), self.gpo().dn.clone());
         let domain = context.profile.domain.clone();
         let weak = self.downgrade();
@@ -568,34 +534,25 @@ impl GpoEditor {
             let read = gio::spawn_blocking(move || read_contents(&connection, &dn, &files)).await;
             let Some(editor) = weak.upgrade() else { return };
             let imp = editor.imp();
-            if generation != imp.generation.get() {
-                return;
-            }
-            let contents = match read {
-                Ok(Ok(contents)) => contents,
-                Ok(Err(error)) => {
-                    let (message, detail) = gpo_error_message(&error, &domain);
+            // A reading that panicked says nothing, as an answer come too late.
+            let Ok(read) = read else { return };
+            let loaded = imp.model.borrow_mut().loaded(generation, read, &domain);
+            match loaded {
+                ev::Loaded::Stale => return,
+                ev::Loaded::Failed { message, detail } => {
                     imp.error.set_title(&message);
                     imp.error
                         .set_description(Some(&glib::markup_escape_text(&detail)));
                     imp.tree_stack.set_visible_child_name("erreur");
                     return;
                 }
-                Err(_) => return,
-            };
+                ev::Loaded::Read => {}
+            }
             imp.read_at.set(Some(Instant::now()));
-            *imp.contents.borrow_mut() = contents.clone();
+            let contents = imp.model.borrow().contents().clone();
             let sections = imp.sections.borrow().clone();
             for s in &sections {
-                let mine: HashMap<ContentFile, Option<Vec<u8>>> = s
-                    .files()
-                    .into_iter()
-                    .map(|f| {
-                        let content = contents.get(&f).cloned().flatten();
-                        (f, content)
-                    })
-                    .collect();
-                s.load(&editor, &mine);
+                s.load(&editor, &ev::contents_of(s.files(), &contents));
             }
             editor.build_tree();
             editor.changed();
@@ -612,7 +569,7 @@ impl GpoEditor {
             .into_iter()
             .map(|part| (part, sections.iter().flat_map(|s| s.nodes(part)).collect()))
             .collect();
-        let roots = ev::tree(&by_part);
+        let roots = imp.model.borrow_mut().set_nodes(&by_part).to_vec();
         let store = store_of(&roots);
         let model = gtk::TreeListModel::new(store, false, false, |item| {
             let node = item.downcast_ref::<EditorNodeObject>()?;
@@ -622,7 +579,6 @@ impl GpoEditor {
             Some(store_of(&node.view().children).upcast())
         });
         let first = imp.tree_selection.model().is_none();
-        *imp.roots.borrow_mut() = roots.clone();
         imp.tree_selection.set_model(Some(&model));
         // The two parts and their policies expanded at once, as the GPMC.
         for i in (0..roots.len()).rev() {
@@ -634,14 +590,14 @@ impl GpoEditor {
         if first {
             imp.tree.grab_focus();
         }
-        let key = key.unwrap_or_else(|| ev::anchor_key(Part::Computer, Anchor::Templates));
+        let key = key.unwrap_or_else(EditorModel::default_key);
         self.choose_again(&model, &key);
         self.show();
     }
 
     fn choose_again(&self, model: &gtk::TreeListModel, key: &str) {
         let imp = self.imp();
-        let roots = imp.roots.borrow().clone();
+        let roots = imp.model.borrow().roots().to_vec();
         let path = ev::path_to(&roots, key);
         if path.is_empty() {
             imp.tree_selection.set_selected(0);
@@ -718,16 +674,10 @@ impl GpoEditor {
         let Some(node) = self.chosen_node() else {
             return;
         };
-        imp.page_title.set_title(&node.title);
-        imp.content_page.set_title(&node.title);
-        let roots = imp.roots.borrow().clone();
-        let path = ev::path_to(&roots, &node.key);
-        let parents: Vec<&str> = path
-            .iter()
-            .take(path.len().saturating_sub(1))
-            .map(|n| n.title.as_str())
-            .collect();
-        imp.page_title.set_subtitle(&parents.join(" › "));
+        let (title, parents) = imp.model.borrow().heading(&node);
+        imp.page_title.set_title(&title);
+        imp.content_page.set_title(&title);
+        imp.page_title.set_subtitle(&parents);
         let Some(section) = self.section(node.section) else {
             self.show_folder(&node);
             return;
@@ -759,7 +709,7 @@ impl GpoEditor {
             imp.folder_list.remove(&row);
         }
         let mut keys = Vec::new();
-        for child in &node.children {
+        for child in ev::folder_rows(node) {
             let row = adw::ActionRow::builder()
                 .title(glib::markup_escape_text(&child.title).as_str())
                 .activatable(true)
@@ -767,7 +717,7 @@ impl GpoEditor {
             row.add_prefix(&gtk::Image::from_icon_name(child.icon));
             row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
             imp.folder_list.append(&row);
-            keys.push(child.key.clone());
+            keys.push(child.key);
         }
         *imp.folder_keys.borrow_mut() = keys;
         imp.stack.set_visible_child_name("dossier");
@@ -821,7 +771,7 @@ impl GpoEditor {
             }
         }
         let mut out = Vec::new();
-        walk(&self.imp().roots.borrow(), 0, &mut out);
+        walk(self.imp().model.borrow().roots(), 0, &mut out);
         out
     }
 
@@ -829,81 +779,6 @@ impl GpoEditor {
     pub fn trial_save(&self) {
         self.save();
     }
-}
-
-// --- Reading and writing through the content API (J7.4, gpo_content) ------------------------------
-
-/// The files of the sections, read on the SYSVOL of the write DC (the PDC emulator)
-/// (`lire_contenus`). Blocking.
-pub fn read_contents(
-    connection: &annuaire_core::Connection,
-    dn: &str,
-    files: &[ContentFile],
-) -> Result<HashMap<ContentFile, Option<Vec<u8>>>, GpoError> {
-    let mut by_part: Vec<(Part, Vec<String>)> = Vec::new();
-    for f in files {
-        match by_part.iter_mut().find(|(p, _)| *p == f.part) {
-            Some((_, paths)) => paths.push(f.path.clone()),
-            None => by_part.push((f.part, vec![f.path.clone()])),
-        }
-    }
-    let reads = gc::read_files(connection, dn, by_part.clone())?;
-    let mut out = HashMap::new();
-    for ((part, paths), read) in by_part.iter().zip(reads) {
-        for path in paths {
-            out.insert(
-                ContentFile::new(*part, path),
-                read.content(path)?.map(<[u8]>::to_vec),
-            );
-        }
-    }
-    Ok(out)
-}
-
-fn work(modifications: Vec<Modification>) -> Work {
-    Arc::new(move |read| {
-        let mut change = ContentChange::default();
-        for m in &modifications {
-            let new = (m.modify)(read.content(&m.file.path)?)?;
-            change.files.push((m.file.path.clone(), new));
-            if let Some(e) = &m.extension
-                && !change.add_extensions.contains(e)
-            {
-                change.add_extensions.push(e.clone());
-            }
-            for e in &m.remove_extensions {
-                if !change.remove_extensions.contains(e) {
-                    change.remove_extensions.push(e.clone());
-                }
-            }
-            change.remarks.extend(m.lines.iter().cloned());
-        }
-        Ok(change)
-    })
-}
-
-/// One changeset for every change: files, version and extensions of each part touched; each
-/// `modify` replayed on the content read again on the PDC; on Samba, the account policy of a
-/// GPO linked to the root goes to the domain object too (`preparer_ecriture`). Blocking.
-pub fn prepare_write(
-    connection: &annuaire_core::Connection,
-    dn: &str,
-    modifications: &[Modification],
-) -> Result<annuaire_core::changes::Changeset, GpoError> {
-    let mut works = Vec::new();
-    for part in [Part::Computer, Part::User] {
-        let mine: Vec<Modification> = modifications
-            .iter()
-            .filter(|m| m.file.part == part)
-            .cloned()
-            .collect();
-        if mine.is_empty() {
-            continue;
-        }
-        let paths = mine.iter().map(|m| m.file.path.clone()).collect();
-        works.push((part, paths, work(mine)));
-    }
-    gc::prepare_contents(connection, dn, works, true, Arc::new(AppCatalog))
 }
 
 /// The sections of the editor, in the order of `SECTIONS` of the Python application.

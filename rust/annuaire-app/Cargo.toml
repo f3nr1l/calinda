@@ -17,6 +17,8 @@ path = "src/main.rs"
 [dependencies]
 annuaire-codecs = { path = "../annuaire-codecs" }
 annuaire-core = { path = "../annuaire-core", features = ["local-copy", "gpo-backup", "gpo-content"] }
+# What the screens show, without GTK: texts, trees, forms, input checks.
+annuaire-views = { path = "../annuaire-views" }
 # Wake-ups of the GLib loop by the thread of a connection (already in the tree of gtk-rs).
 futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false }
@@ -28,6 +30,3 @@ gettext-rs = { version = "0.8", features = ["gettext-system"] }
 
 [lints]
 workspace = true
-
-[dev-dependencies]
-serde_json = "1"

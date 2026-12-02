@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 René Onier
+#
+# Workspace of the macOS application, apart from `rust/`: the Linux packages, the archive of
+# the crates and the CI read `rust/Cargo.toml` only and see nothing of this one.
+
+[workspace]
+resolver = "3"
+members = ["bridge", "bindgen"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# The binding generator of uniffi 0.33 asks for 1.88.
+rust-version = "1.88"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+uniffi = "0.33"
+
+[profile.release]
+lto = true
+codegen-units = 1
+# A wrong value is worse than a panic: arithmetic stays checked in release builds.
+overflow-checks = true
+# No `strip`: the binding generator reads the metadata of the interface from the symbols
+# of the library; the application is stripped when it is linked.
+
+[patch.crates-io]
+# The same patched copies as `rust/Cargo.toml` (rust/vendor/README.md).
+ldap3 = { path = "../rust/vendor/ldap3" }
+libgssapi = { path = "../rust/vendor/libgssapi" }

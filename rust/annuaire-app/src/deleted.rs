@@ -20,37 +20,22 @@ use std::sync::Arc;
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use annuaire_codecs::Guid;
-use annuaire_codecs::time::{self, UtcTime};
 use annuaire_core::cache::Source;
 use annuaire_core::changes::{Issue, Report};
-use annuaire_core::recycle::{self, Bin, Filter, Problem, Restoration};
+use annuaire_core::recycle::{self, Bin, Filter};
 use annuaire_core::source::Item;
+use annuaire_views::deleted_model::{self as dm, RestoreStep};
 use gtk::{gio, glib};
 
 use crate::account_views as av;
-use crate::catalog::AppCatalog;
 use crate::deleted_views as dv;
-use crate::errors;
 use crate::feed::Feed;
-use crate::i18n::{fill, tr};
 use crate::writes::{self, Options};
-
-/// Rows shown at most.
-pub const MAX_ROWS: usize = 500;
 
 fn empty(list: &gtk::ListBox) {
     while let Some(child) = list.row_at_index(0) {
         list.remove(&child);
     }
-}
-
-fn now() -> Option<UtcTime> {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    let nttime = time::unix_to_nttime(i64::try_from(seconds).ok()?).ok()?;
-    time::nttime_to_utc(nttime).ok().flatten()
 }
 
 // --- The window -------------------------------------------------------------------------------
@@ -237,7 +222,7 @@ impl DeletedWindow {
     pub fn reload(&self) {
         let imp = self.imp();
         let Some(context) = writes::context(self) else {
-            imp.error.set_title(&tr("No domain is open."));
+            imp.error.set_title(&dm::no_domain_title());
             imp.state.set_visible_child_name("erreur");
             return;
         };
@@ -262,10 +247,10 @@ impl DeletedWindow {
                     imp.state.set_visible_child_name("contenu");
                 }
                 Ok(Err(failure)) => {
-                    let problem = errors::failure_problem(&failure, &domain);
-                    imp.error.set_title(&tr("Deleted objects cannot be read"));
+                    let (title, description) = dm::bin_failed(&failure, &domain);
+                    imp.error.set_title(&title);
                     imp.error
-                        .set_description(Some(&glib::markup_escape_text(&problem.message)));
+                        .set_description(Some(&glib::markup_escape_text(&description)));
                     imp.state.set_visible_child_name("erreur");
                 }
                 Err(_) => {}
@@ -275,20 +260,12 @@ impl DeletedWindow {
 
     fn filter(&self) -> Filter {
         let imp = self.imp();
-        let kind = dv::KINDS
-            .get(imp.kind_dropdown.selected() as usize)
-            .copied()
-            .flatten();
-        let since = dv::PERIODS
-            .get(imp.period_dropdown.selected() as usize)
-            .copied()
-            .flatten()
-            .and_then(|days| now()?.add_seconds(-days * 86_400));
-        Filter {
-            text: imp.search_entry.text().to_string(),
-            kind,
-            since,
-        }
+        dm::filter(
+            &imp.search_entry.text(),
+            imp.kind_dropdown.selected() as usize,
+            imp.period_dropdown.selected() as usize,
+            dm::now(),
+        )
     }
 
     /// The list, filtered.
@@ -296,38 +273,29 @@ impl DeletedWindow {
         let imp = self.imp();
         let filter = self.filter();
         empty(&imp.list);
-        let guard = imp.bin.borrow();
-        let Some(bin) = guard.as_ref() else { return };
-        let matching: Vec<&recycle::DeletedObject> = bin
-            .objects
-            .iter()
-            .filter(|o| recycle::matches(o, &filter))
-            .collect();
-        let mut rows = Vec::new();
-        for object in matching.iter().take(MAX_ROWS) {
-            imp.list.append(&self.row(bin, object));
-            rows.push(object.guid);
+        let listing = {
+            let guard = imp.bin.borrow();
+            let Some(bin) = guard.as_ref() else { return };
+            dm::listing(bin, &filter)
+        };
+        for row in &listing.rows {
+            imp.list.append(&self.row(row));
         }
-        imp.count_label.set_label(&dv::count_text(
-            rows.len(),
-            matching.len(),
-            bin.objects.len(),
-        ));
-        *imp.rows.borrow_mut() = rows;
-        drop(guard);
+        imp.count_label.set_label(&listing.count);
+        *imp.rows.borrow_mut() = listing.rows.iter().map(|r| r.guid).collect();
         self.selection_changed();
     }
 
-    fn row(&self, bin: &Bin, object: &recycle::DeletedObject) -> adw::ActionRow {
+    fn row(&self, shown: &dm::DeletedRow) -> adw::ActionRow {
         let row = adw::ActionRow::builder()
-            .title(glib::markup_escape_text(&object.name).as_str())
-            .subtitle(glib::markup_escape_text(&dv::row_subtitle(bin, object)).as_str())
+            .title(glib::markup_escape_text(&shown.name).as_str())
+            .subtitle(glib::markup_escape_text(&shown.subtitle).as_str())
             .subtitle_lines(2)
             .activatable(!self.read_only())
             .build();
-        if let Some(why) = bin.unrestorable(object) {
+        if let Some(why) = &shown.unrestorable {
             let label = gtk::Label::builder()
-                .label(dv::unrestorable_text(why))
+                .label(why.as_str())
                 .wrap(true)
                 .max_width_chars(28)
                 .xalign(1.0)
@@ -351,26 +319,10 @@ impl DeletedWindow {
     fn selection_changed(&self) {
         let imp = self.imp();
         let selected = self.selected();
-        let bin = imp.bin.borrow();
-        let detail = match (selected.as_slice(), bin.as_ref()) {
-            ([one], Some(bin)) => bin.get(one).map(dv::kept_text),
-            ([_, _, ..], _) => Some(fill(
-                &tr("{n} objects selected."),
-                &[("n", &selected.len().to_string())],
-            )),
-            _ => None,
-        };
-        imp.detail_label.set_label(
-            &detail.unwrap_or_else(|| tr("Select a deleted object to see what it kept.")),
-        );
-        let restorable = bin.as_ref().is_some_and(|b| {
-            selected
-                .iter()
-                .filter_map(|g| b.get(g))
-                .any(|o| b.unrestorable(o).is_none())
-        });
+        let selection = dm::selection(imp.bin.borrow().as_ref(), &selected);
+        imp.detail_label.set_label(&selection.detail);
         imp.restore_button
-            .set_sensitive(restorable && !self.read_only());
+            .set_sensitive(selection.restorable && !self.read_only());
     }
 
     // --- Restoration --------------------------------------------------------------------------
@@ -431,25 +383,27 @@ impl DeletedWindow {
         out
     }
 
-    /// Filters by `text`, selects the rows named `names` and opens the dialog (trials).
+    /// Filters by `text`, selects the rows named `names` and opens the dialog (trials). A name
+    /// deleted several times (objects left by earlier trials) selects its most recent row
+    /// only, the first of the list.
     pub fn trial_restore(&self, text: &str, names: &[&str]) -> bool {
         let imp = self.imp();
         imp.search_entry.set_text(text);
         self.show();
         let mut i = 0;
-        let mut found = 0;
+        let mut found: Vec<String> = Vec::new();
         while let Some(row) = imp.list.row_at_index(i) {
             let name = row
                 .downcast_ref::<adw::ActionRow>()
                 .map(|r| r.title().to_string())
                 .unwrap_or_default();
-            if names.contains(&name.as_str()) {
+            if names.contains(&name.as_str()) && !found.contains(&name) {
                 imp.list.select_row(Some(&row));
-                found += 1;
+                found.push(name);
             }
             i += 1;
         }
-        if found == 0 {
+        if found.is_empty() {
             return false;
         }
         self.restore();
@@ -479,8 +433,7 @@ crate::accounts::dialog_type!(
     },
     {
         source: RefCell<Option<std::sync::Arc<dyn annuaire_core::cache::Source>>>,
-        bin: RefCell<Option<annuaire_core::recycle::Bin>>,
-        selected: RefCell<Vec<annuaire_codecs::Guid>>,
+        form: RefCell<Option<annuaire_views::deleted_model::RestoreForm>>,
         results: OnceCell<gtk::gio::ListStore>,
         feed: RefCell<Option<std::rc::Rc<crate::feed::Feed>>>,
         restored: RefCell<Option<super::Restored>>,
@@ -492,9 +445,6 @@ crate::accounts::dialog_type!(
         "confirm" => |d, _| { d.confirm(); None },
     ]
 );
-
-/// Destinations shown at most.
-const DESTINATIONS: usize = 200;
 
 impl RestoreDialog {
     pub fn new(source: Arc<dyn Source>, bin: Bin, selected: Vec<Guid>, restored: Restored) -> Self {
@@ -514,27 +464,15 @@ impl RestoreDialog {
                 .upcast()
         });
         let _ = imp.results.set(results);
-        let objects: Vec<&recycle::DeletedObject> =
-            selected.iter().filter_map(|g| bin.get(g)).collect();
-        dialog.set_title(&match objects.as_slice() {
-            [one] => fill(&tr("Restore “{nom}”"), &[("nom", &one.name)]),
-            many => fill(
-                &tr("Restore {n} objects"),
-                &[("n", &many.len().to_string())],
-            ),
-        });
-        if let [one] = objects.as_slice() {
-            imp.name_entry.set_text(&one.name);
-        } else {
-            imp.name_group.set_visible(false);
+        let form = dm::RestoreForm::new(bin, selected);
+        dialog.set_title(&form.title);
+        match &form.name {
+            Some(name) => imp.name_entry.set_text(name),
+            None => imp.name_group.set_visible(false),
         }
-        let parents = objects
-            .iter()
-            .any(|o| bin.children(&o.guid).next().is_some());
-        imp.children_group.set_visible(parents);
+        imp.children_group.set_visible(form.children_offered);
         *imp.source.borrow_mut() = Some(source);
-        *imp.bin.borrow_mut() = Some(bin);
-        *imp.selected.borrow_mut() = selected;
+        *imp.form.borrow_mut() = Some(form);
         *imp.restored.borrow_mut() = Some(restored);
         dialog
     }
@@ -566,28 +504,14 @@ impl RestoreDialog {
         let Some(source) = imp.source.borrow().clone() else {
             return;
         };
-        let mut filter = "(objectClass=organizationalUnit)".to_owned();
-        if !text.is_empty() {
-            let start = annuaire_core::search::starts_with("name", text).unwrap_or_default();
-            filter =
-                format!("(&(|(objectClass=organizationalUnit)(objectClass=container)){start})");
-        }
+        let filter = dm::destinations_filter(text);
         let found: Rc<RefCell<Vec<String>>> = Rc::default();
         let (into, weak) = (found.clone(), self.downgrade());
         let feed = Feed::start(
             |notifier| source.search_under(filter, None, notifier).flux,
             move |items: Vec<Item>| {
                 let Some(dialog) = weak.upgrade() else { return };
-                let mut found = into.borrow_mut();
-                for item in &items {
-                    if let Item::Object(object) = item
-                        && found.len() < DESTINATIONS
-                    {
-                        found.push(object.common().dn.clone());
-                    }
-                }
-                let mut sorted = found.clone();
-                sorted.sort_by_cached_key(|d| av::parent_label(d));
+                let sorted = dm::destinations_received(&mut into.borrow_mut(), &items);
                 if let Some(results) = dialog.imp().results.get() {
                     let objects: Vec<glib::Object> = sorted
                         .iter()
@@ -623,31 +547,24 @@ impl RestoreDialog {
 
     fn confirm(&self) {
         let imp = self.imp();
-        let target = if imp.elsewhere_switch.is_active() {
-            let Some(target) = self.destination() else {
-                self.show_problem(Some(&tr("Choose a destination.")));
-                return;
-            };
-            Some(target)
-        } else {
-            None
-        };
-        let Some(bin) = imp.bin.borrow().clone() else {
+        let Some(form) = imp.form.borrow().clone() else {
             return;
         };
-        let selected = imp.selected.borrow().clone();
-        let name = imp.name_entry.text().trim().to_owned();
-        let original = match selected.as_slice() {
-            [one] => bin.get(one).map(|o| o.name.clone()),
-            _ => None,
+        let elsewhere = imp.elsewhere_switch.is_active();
+        let choice = form.choice(
+            elsewhere,
+            elsewhere.then(|| self.destination()).flatten(),
+            &imp.name_entry.text(),
+            imp.children_switch.is_active(),
+        );
+        let choice = match choice {
+            Ok(choice) => choice,
+            Err(problem) => {
+                self.show_problem(Some(&problem));
+                return;
+            }
         };
-        let choice = Restoration {
-            selected,
-            target,
-            name: (original.as_ref().is_some_and(|o| *o != name) && !name.is_empty())
-                .then_some(name),
-            children: imp.children_group.is_visible() && imp.children_switch.is_active(),
-        };
+        let bin = form.bin;
         let Some(context) = writes::context(self) else {
             return;
         };
@@ -655,14 +572,13 @@ impl RestoreDialog {
         let (connection, weak) = (context.connection.clone(), self.downgrade());
         let domain = context.profile.domain.clone();
         glib::spawn_future_local(async move {
-            let prepared = gio::spawn_blocking(move || {
-                recycle::prepare(&connection, &bin, &choice, &AppCatalog)
-            })
-            .await;
+            let prepared =
+                gio::spawn_blocking(move || dm::prepare(&connection, &bin, &choice)).await;
             let Some(dialog) = weak.upgrade() else { return };
             dialog.imp().confirm_button.set_sensitive(true);
-            match prepared {
-                Ok(Ok(Ok(changeset))) => {
+            let Ok(prepared) = prepared else { return };
+            match dm::restore_step(prepared, &domain) {
+                RestoreStep::Propose(changeset) => {
                     dialog.show_problem(None);
                     let restored = dialog.imp().restored.borrow().clone();
                     let weak = dialog.downgrade();
@@ -684,24 +600,18 @@ impl RestoreDialog {
                         },
                     );
                 }
-                Ok(Ok(Err(problems))) => dialog.refused(&problems),
-                Ok(Err(failure)) => {
-                    let problem = errors::failure_problem(&failure, &domain);
-                    dialog.show_problem(Some(&problem.message));
+                // What prevents the restoration; a free name proposed goes in the field
+                // « Name ».
+                RestoreStep::Refused { message, name } => {
+                    dialog.show_problem(Some(&message));
+                    let imp = dialog.imp();
+                    if let (Some(name), true) = (name, imp.name_group.is_visible()) {
+                        imp.name_entry.set_text(&name);
+                    }
                 }
-                Err(_) => {}
+                RestoreStep::Failed(message) => dialog.show_problem(Some(&message)),
             }
         });
-    }
-
-    /// What prevents the restoration; a free name proposed goes in the field « Name ».
-    fn refused(&self, problems: &[Problem]) {
-        let texts: Vec<String> = problems.iter().map(dv::problem_text).collect();
-        self.show_problem(Some(&texts.join("\n")));
-        let imp = self.imp();
-        if let ([Problem::NameTaken { free, .. }], true) = (problems, imp.name_group.is_visible()) {
-            imp.name_entry.set_text(&dv::free_name(free));
-        }
     }
 
     // --- Trials ------------------------------------------------------------------------------

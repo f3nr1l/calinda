@@ -7,69 +7,53 @@
 
 mod a11y;
 mod access;
-mod access_views;
-mod account_views;
 mod accounts;
 mod application;
-mod attribute_views;
 mod attributes;
 mod bulk;
-mod bulk_views;
-mod catalog;
-mod codec_texts;
 mod config;
-mod countries;
 mod delegation;
 mod deleted;
-mod deleted_views;
 mod dialogs;
 mod dns;
 mod dns_health;
 mod dns_record;
-mod dns_views;
-mod errors;
 mod feed;
 mod file_security;
 mod folders;
 mod gpo;
 mod gpo_dialogs;
 mod gpo_editor;
-mod gpo_editor_views;
 mod gpo_security;
-mod gpo_security_views;
-mod gpo_views;
-mod health_views;
 mod history;
 mod home;
 mod i18n;
-mod inputs;
 mod members;
 mod objects;
 mod policy;
-mod policy_views;
-mod preference_views;
 mod preferences;
-mod preview_views;
 mod pso;
-mod pso_views;
 mod recovery;
 mod scope;
 mod search;
 mod security;
-mod security_views;
 mod settings;
-mod share_views;
 mod shares;
 mod sheet;
-mod sheet_views;
-mod template_views;
 mod templates;
-mod texts;
 mod trial;
-mod views;
 mod window;
 mod writes;
 
+// What the screens show and decide, without GTK (`annuaire-views`): named from the root, as
+// when these modules were part of this crate.
+use annuaire_views::{
+    access_views, account_views, attribute_views, bulk_views, deleted_views, dns_form, dns_state,
+    dns_views, errors, gpo_dialog_views, gpo_editor_views, gpo_security_model, gpo_security_views,
+    gpo_views, gpo_window_views, gpo_write_views, health_views, ntfs_editor, policy_views,
+    preference_models, preference_views, preview_views, pso_views, security_views, share_form,
+    share_session, share_views, sheet_views, template_model, template_views, texts, views,
+};
 use gtk::glib;
 
 fn main() -> glib::ExitCode {

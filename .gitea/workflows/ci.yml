@@ -5,9 +5,9 @@
 # hors ligne, cargo test dans %check), paquet installé et lancé jusqu'à son aide, catalogue
 # français et traductions du .desktop et de la metainfo vérifiés, rpmlint, RPM publié en
 # artefact.
-# Rust : crates annuaire-codecs, annuaire-core et annuaire-app dans Fedora (cargo du système),
-# fmt, clippy, tests (vecteurs partagés, logique des écrans) ; Blueprint compilés et catalogue
-# fr complet, .pot du dépôt égal à celui des sources.
+# Rust : crates annuaire-codecs, annuaire-core, annuaire-views et annuaire-app dans Fedora
+# (cargo du système), fmt, clippy, tests (vecteurs partagés, logique des écrans) ; Blueprint
+# compilés et catalogue fr complet, .pot du dépôt égal à celui des sources.
 # Les tests labo (ADR 0020, #[ignore]) ne tournent pas ici. Aucun secret requis.
 name: CI
 
@@ -77,6 +77,7 @@ jobs:
         with:
           name: rpm-fedora-44
           path: ${{ runner.temp }}/paquets/
+          retention-days: 7
 
   rust:
     runs-on: ubuntu-latest

@@ -16,7 +16,7 @@ Release:        1%{?dist}
 Summary:        Active Directory and Samba domain administration for GNOME
 Summary(fr):    Administration d'un domaine Active Directory ou Samba pour GNOME
 # Code sous GPL ; icônes de l'application sous CC-BY-SA-4.0 ; crates liées à l'application
-# sous leurs licences (relevé du 2026-10-16 : cargo tree -p annuaire-app -e normal
+# sous leurs licences (relevé du 2026-12-01 : cargo tree -p annuaire-app -e normal
 # --format '{l}', cible Linux).
 License:        GPL-3.0-or-later AND CC-BY-SA-4.0 AND (MIT OR Apache-2.0) AND MIT AND Apache-2.0 AND Unicode-3.0 AND ISC AND Zlib AND (Unlicense OR MIT) AND (0BSD OR MIT OR Apache-2.0) AND (Zlib OR Apache-2.0 OR MIT)
 URL:            https://github.com/f3nr1l/calinda
@@ -93,7 +93,7 @@ test -f %{buildroot}%{_datadir}/io.github.f3nr1l.Calinda/calinda.gresource
 cargo test --manifest-path rust/Cargo.toml --offline --locked --release \
     --config "source.crates-io.replace-with='vendored'" \
     --config "source.vendored.directory='rust/vendor-cargo'" \
-    --target-dir %{_vpath_builddir}/rust/target -p annuaire-app -p annuaire-codecs
+    --target-dir %{_vpath_builddir}/rust/target -p annuaire-app -p annuaire-views -p annuaire-codecs
 
 %files -f %{name}.lang
 %license COPYING
@@ -107,6 +107,12 @@ cargo test --manifest-path rust/Cargo.toml --offline --locked --release \
 %{_datadir}/icons/hicolor/symbolic/apps/io.github.f3nr1l.Calinda-symbolic.svg
 
 %changelog
+* Tue Dec 01 2026 René Onier <f3nr1l@me.com> - 1.5.2-1
+- Corrigé : « Nouvel utilisateur » et « Nouveau contact » fermaient l'application à la
+  première lettre saisie ; sécurité et contenu d'un objet tout juste créé lus sur le
+  contrôleur des écritures ; bandeau SYSVOL d'un contrôleur injoignable.
+- Présentation et logique des écrans sorties de GTK (crate annuaire-views).
+
 * Fri Oct 30 2026 René Onier <f3nr1l@me.com> - 1.5.0-1
 - Lecture du mot de passe LAPS chiffré (msLAPS-EncryptedPassword) : DCE/RPC authentifié
   Kerberos et scellé, MS-GKDI, DPAPI-NG (accord de clés DH/ECDH), par l'OpenSSL du système.

@@ -20,18 +20,19 @@
 //! The undo of a deletion restores the objects still under `Deleted Objects` instead of
 //! recreating them (`recycle::undo`, ADR 0024): the button of the history then reads
 //! « Restore from Deleted Objects », once the DC said they are there.
+//!
+//! What is listed, what can be undone and how, what is proposed at the start and the backups
+//! to purge are decided without widgets in `annuaire_views::history_views`; this module
+//! builds the dialogs, asks the questions and runs the blocking steps outside the main loop.
 
 use std::sync::Arc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use annuaire_core::changes::{self, Report};
-use annuaire_core::{propagation, recycle, writer};
+use annuaire_core::changes::Report;
+use annuaire_views::history_views::{self as hv, Choice, LastUndo, Settlement, UndoPlan};
 use gtk::{gio, glib};
 
-use crate::catalog::AppCatalog;
-use crate::errors;
-use crate::i18n::{fill, tr, tr_n};
 use crate::preview_views::{self as pv, HistoryEntry};
 use crate::writes::{self, Options, WriteContext};
 
@@ -94,7 +95,7 @@ mod imp {
     use std::sync::Arc;
 
     use adw::subclass::prelude::*;
-    use annuaire_core::changes::Report;
+    use annuaire_views::history_views::History;
     use gtk::glib;
 
     use crate::scope::TemplateScope;
@@ -114,7 +115,8 @@ mod imp {
         #[template_child]
         pub detail: TemplateChild<gtk::Label>,
         pub context: OnceCell<Arc<WriteContext>>,
-        pub reports: RefCell<Vec<Report>>,
+        /// The journal as read last: its entries are the rows of the list.
+        pub history: RefCell<History>,
     }
 
     impl std::fmt::Debug for HistoryDialog {
@@ -184,15 +186,15 @@ impl HistoryDialog {
     /// `reload`.
     fn read(&self) {
         let imp = self.imp();
-        let context = self.context().clone();
-        let reports = writer::read_journal(&context.journal);
-        let entries = pv::history_entries(&reports, &context.profile.domain);
-        *imp.reports.borrow_mut() = reports;
-        imp.store.remove_all();
-        let objects: Vec<glib::Object> = entries
-            .into_iter()
+        let history = hv::History::read(self.context());
+        let objects: Vec<glib::Object> = history
+            .entries()
+            .iter()
+            .cloned()
             .map(|e| Entry::new(e).upcast())
             .collect();
+        *imp.history.borrow_mut() = history;
+        imp.store.remove_all();
         imp.store.splice(0, 0, &objects);
         imp.stack
             .set_visible_child_name(if objects.is_empty() { "vide" } else { "liste" });
@@ -214,34 +216,26 @@ impl HistoryDialog {
         let entry = self.entry();
         imp.detail
             .set_label(entry.as_ref().map_or("", |e| e.detail.as_str()));
-        imp.undo_change_button.set_label(&tr("Undo this change"));
+        imp.undo_change_button.set_label(&hv::undo_label(false));
         imp.undo_change_button
             .set_sensitive(entry.as_ref().is_some_and(|e| e.undoable));
-        let Some(entry) = entry.filter(|e| e.undoable) else {
+        let Some(entry) = entry else {
             return;
         };
-        let guids = imp
-            .reports
-            .borrow()
-            .iter()
-            .find(|r| r.id == entry.id)
-            .map(recycle::deleted_guids)
-            .unwrap_or_default();
+        let guids = imp.history.borrow().deleted(&entry);
         if guids.is_empty() {
             return;
         }
-        let (connection, weak) = (self.context().connection.clone(), self.downgrade());
+        let (context, weak) = (self.context().clone(), self.downgrade());
         glib::spawn_future_local(async move {
-            let found = gio::spawn_blocking(move || recycle::find(&connection, &guids)).await;
+            let found = gio::spawn_blocking(move || hv::restorable(&context, &guids)).await;
             let Some(dialog) = weak.upgrade() else { return };
             let still = dialog.entry().is_some_and(|e| e.id == entry.id);
-            let restorable = matches!(&found, Ok(Ok(bin))
-                if bin.objects.iter().any(|o| bin.unrestorable(o).is_none()));
-            if still && restorable {
+            if still && matches!(found, Ok(true)) {
                 dialog
                     .imp()
                     .undo_change_button
-                    .set_label(&tr("Restore from Deleted Objects"));
+                    .set_label(&hv::undo_label(true));
             }
         });
     }
@@ -249,8 +243,14 @@ impl HistoryDialog {
     /// `undo_change`.
     fn undo(&self) {
         let Some(entry) = self.entry() else { return };
-        let reports = self.imp().reports.borrow().clone();
-        let Some(report) = reports.iter().find(|r| r.id == entry.id).cloned() else {
+        let (report, reports) = {
+            let history = self.imp().history.borrow();
+            (
+                history.report(&entry.id).cloned(),
+                history.reports().to_vec(),
+            )
+        };
+        let Some(report) = report else {
             return;
         };
         let weak = self.downgrade();
@@ -306,23 +306,19 @@ pub fn undo_last(window: &impl IsA<gtk::Widget>) {
     let Some(context) = writes::context(window) else {
         return;
     };
-    let reports = writer::read_journal(&context.journal);
-    let Some(report) = pv::last_undoable(&reports, &context.profile.domain) else {
-        writes::announce(window, &tr("No change to undo."), None);
-        return;
-    };
-    writes::announce(
-        window,
-        &fill(
-            &tr("Undo of “{titre}”"),
-            &[("titre", &pv::changeset_title(&report.changeset))],
-        ),
-        None,
-    );
-    // The whole journal: an object already brought back by a previous Ctrl+Z is expected in
-    // the version this one left (ADR 0006 § 5.1).
-    let report = report.clone();
-    propose_inverse(window, context, report, reports, Box::new(|_| {}));
+    match hv::last_undo(&context) {
+        LastUndo::Nothing(notice) => writes::announce(window, &notice, None),
+        LastUndo::Undo {
+            notice,
+            report,
+            reports,
+        } => {
+            writes::announce(window, &notice, None);
+            // The whole journal: an object already brought back by a previous Ctrl+Z is
+            // expected in the version this one left (ADR 0006 § 5.1).
+            propose_inverse(window, context, *report, reports, Box::new(|_| {}));
+        }
+    }
 }
 
 /// Proposes the inverse of `report` as the resumption of it. The objects it deleted that are
@@ -335,44 +331,38 @@ pub fn propose_inverse(
     reports: Vec<Report>,
     finished: writes::Finished,
 ) {
-    // A batch of a change in bulk: the whole series is undone (ADR 0026).
-    if crate::bulk::undo_report(widget, &report) {
-        finished(None);
-        return;
-    }
     let options = |id: String, finished: writes::Finished| Options {
         resumes: Some(id),
         finished: Some(finished),
         ..Options::default()
     };
-    if recycle::deleted_guids(&report).is_empty() {
-        if let Some(inverse) = pv::inverse(&report, &reports) {
-            writes::propose(widget, inverse, options(report.id.clone(), finished));
+    match hv::undo_plan(&report, &reports) {
+        // A batch of a change in bulk: the whole series is undone (ADR 0026).
+        UndoPlan::Series(id) => {
+            crate::bulk::propose_undo(widget, &id);
+            finished(None);
         }
-        return;
+        UndoPlan::Propose { changeset, resumes } => {
+            writes::propose(widget, changeset, options(resumes, finished));
+        }
+        UndoPlan::Nothing => {}
+        UndoPlan::ReadDeleted => {
+            let weak = widget.as_ref().downgrade();
+            glib::spawn_future_local(async move {
+                let (r, j) = (report.clone(), reports.clone());
+                let restored =
+                    gio::spawn_blocking(move || hv::undo_of_deletion(&context, &r, &j)).await;
+                let Some(widget) = weak.upgrade() else { return };
+                let inverse = restored.unwrap_or_else(|_| pv::inverse(&report, &reports));
+                if let Some(inverse) = inverse {
+                    writes::propose(&widget, inverse, options(report.id.clone(), finished));
+                }
+            });
+        }
     }
-    let weak = widget.as_ref().downgrade();
-    glib::spawn_future_local(async move {
-        let connection = context.connection.clone();
-        let (r, j) = (report.clone(), reports.clone());
-        let restored =
-            gio::spawn_blocking(move || recycle::undo(&connection, &r, &j, &AppCatalog)).await;
-        let Some(widget) = weak.upgrade() else { return };
-        let inverse = match restored {
-            Ok(Ok(Some(changeset))) => Some(changeset),
-            _ => pv::inverse(&report, &reports),
-        };
-        if let Some(inverse) = inverse {
-            writes::propose(&widget, inverse, options(report.id.clone(), finished));
-        }
-    });
 }
 
 // --- Backups of the propagations -----------------------------------------------------------
-
-fn megabytes(bytes: u64) -> String {
-    format!("{:.1}", bytes as f64 / 1_048_576.0)
-}
 
 /// At the start, in a thread of its own: removes the backups of propagation the journal no
 /// longer names and older than the retention of the settings (`jours-sauvegardes-propagation`,
@@ -382,22 +372,7 @@ pub fn purge_old_backups(settings: &gio::Settings) {
     if days == 0 {
         return;
     }
-    std::thread::spawn(move || {
-        let journal = annuaire_core::journal::Journal::new(
-            None,
-            annuaire_core::journal::MAX_SIZE,
-            annuaire_core::journal::ARCHIVES,
-        );
-        let Ok(stored) = propagation::inventory(None, || writer::read_journal(&journal)) else {
-            return;
-        };
-        let _ = propagation::purge(
-            None,
-            &stored,
-            std::time::Duration::from_secs(days * 86_400),
-            std::time::SystemTime::now(),
-        );
-    });
+    std::thread::spawn(move || hv::purge_old_backups(days));
 }
 
 /// « Backups of propagations »: what the folder holds, and the removal of the backups the
@@ -406,63 +381,21 @@ fn manage_backups(dialog: &HistoryDialog) {
     let context = dialog.context().clone();
     let weak = dialog.downgrade();
     glib::spawn_future_local(async move {
-        let listed = gio::spawn_blocking(move || {
-            propagation::inventory(None, || writer::read_journal(&context.journal))
-        })
-        .await;
+        let listed = gio::spawn_blocking(move || hv::Backups::read(&context)).await;
         let Some(dialog) = weak.upgrade() else { return };
-        let stored = match listed {
-            Ok(Ok(stored)) => stored,
-            Ok(Err(e)) => {
-                writes::show_error(
-                    &dialog,
-                    &tr("Cannot read the backups"),
-                    &propagation::backup_dir().display().to_string(),
-                    &e.to_string(),
-                );
+        let backups = match listed {
+            Ok(Ok(backups)) => backups,
+            Ok(Err(error)) => {
+                writes::show_message(&dialog, &error);
                 return;
             }
             Err(_) => return,
         };
-        let size = |kept: bool| -> (usize, u64) {
-            stored
-                .iter()
-                .filter(|s| s.referenced == kept)
-                .fold((0, 0), |(n, b), s| (n + 1, b + s.size))
-        };
-        let (named, named_bytes) = size(true);
-        let (loose, loose_bytes) = size(false);
-        let named_text = fill(
-            &tr_n(
-                "{n} backup ({taille} MB) is named by the log: Ctrl+Z, the history and resuming read it, it is kept.",
-                "{n} backups ({taille} MB) are named by the log: Ctrl+Z, the history and resuming read them, they are kept.",
-                named as u64,
-            ),
-            &[
-                ("n", &named.to_string()),
-                ("taille", &megabytes(named_bytes)),
-            ],
-        );
-        let loose_text = fill(
-            &tr_n(
-                "{n} backup ({taille} MB) is no longer named by the log (its older entries are gone) and can be removed.",
-                "{n} backups ({taille} MB) are no longer named by the log (its older entries are gone) and can be removed.",
-                loose as u64,
-            ),
-            &[
-                ("n", &loose.to_string()),
-                ("taille", &megabytes(loose_bytes)),
-            ],
-        );
-        let body = format!(
-            "{}\n\n{named_text}\n{loose_text}",
-            propagation::backup_dir().display()
-        );
-        let alert = adw::AlertDialog::new(Some(&tr("Backups of propagations")), Some(&body));
-        alert.add_response("fermer", &tr("Close"));
+        let alert = adw::AlertDialog::new(Some(&backups.title), Some(&backups.text));
+        alert.add_response("fermer", &backups.close_label);
         alert.set_close_response("fermer");
-        if loose > 0 {
-            alert.add_response("retirer", &tr("Remove the backups no longer named"));
+        if let Some(label) = &backups.remove_label {
+            alert.add_response("retirer", label);
             alert.set_response_appearance("retirer", adw::ResponseAppearance::Destructive);
         }
         let weak = dialog.downgrade();
@@ -471,34 +404,9 @@ fn manage_backups(dialog: &HistoryDialog) {
                 return;
             }
             let Some(dialog) = weak.upgrade() else { return };
-            let done = propagation::purge(
-                None,
-                &stored,
-                std::time::Duration::ZERO,
-                std::time::SystemTime::now(),
-            );
-            match done {
-                Ok(purged) => writes::announce(
-                    &dialog,
-                    &fill(
-                        &tr_n(
-                            "{n} backup removed ({taille} MB).",
-                            "{n} backups removed ({taille} MB).",
-                            purged.removed as u64,
-                        ),
-                        &[
-                            ("n", &purged.removed.to_string()),
-                            ("taille", &megabytes(purged.bytes)),
-                        ],
-                    ),
-                    None,
-                ),
-                Err(e) => writes::show_error(
-                    &dialog,
-                    &tr("Cannot remove the backups"),
-                    &propagation::backup_dir().display().to_string(),
-                    &e.to_string(),
-                ),
+            match backups.remove() {
+                Ok(notice) => writes::announce(&dialog, &notice, None),
+                Err(error) => writes::show_message(&dialog, &error),
             }
         });
         alert.present(Some(&dialog));
@@ -515,102 +423,48 @@ pub fn propose_resume(window: &crate::window::Window) {
     };
     let weak = window.downgrade();
     glib::spawn_future_local(async move {
-        let for_reading = context.clone();
-        let settled = gio::spawn_blocking(move || {
-            let domain = for_reading.profile.domain.clone();
-            let first = writer::to_resume(&for_reading.journal)
-                .into_iter()
-                .find(|r| r.domain == domain)?;
-            let settled = writer::ascertain(&for_reading.connection, &first);
-            Some((first, settled))
-        })
-        .await;
-        let (Some(window), Ok(Some((first, settled)))) = (weak.upgrade(), settled) else {
+        let settled = gio::spawn_blocking(move || hv::to_settle(&context)).await;
+        let (Some(window), Ok(Some(settled))) = (weak.upgrade(), settled) else {
             return;
         };
         match settled {
-            Ok(report) => ask(&window, &first, report),
-            Err(failure) => {
-                let problem = errors::failure_problem(&failure, &context.profile.domain);
-                writes::show_error(
-                    &window,
-                    &tr("Cannot resume"),
-                    &problem.message,
-                    &problem.detail,
-                );
-            }
+            Ok(settlement) => ask(&window, settlement),
+            Err(error) => writes::show_message(&window, &error),
         }
     });
 }
 
-/// What the dialog says of a propagation cut by a stop of the application (ADR 0023 § 8):
-/// what its backup holds, and what each choice does.
-fn cut_text(cut: &changes::Operation) -> String {
-    let changes::Operation::PropagateInheritance { unc, backup, .. } = cut else {
-        return String::new();
-    };
-    let saved = propagation::saved_count(&propagation::backup_path(backup, None)).unwrap_or(0);
-    fill(
-        &tr_n(
-            "The propagation under {chemin} was cut by a stop of the application; its backup holds {n} element. « Complete » propagates again and writes only what is not yet as it must be; « Undo what was done » writes back what was saved.",
-            "The propagation under {chemin} was cut by a stop of the application; its backup holds {n} elements. « Complete » propagates again and writes only what is not yet as it must be; « Undo what was done » writes back what was saved.",
-            saved as u64,
-        ),
-        &[("chemin", unc), ("n", &saved.to_string())],
-    )
-}
-
 /// `_demander`.
-fn ask(window: &crate::window::Window, interrupted: &Report, report: Report) {
-    let complete = changes::completion(interrupted, &report)
-        .ok()
-        .filter(|c| !c.operations.is_empty());
-    let mut body = format!(
-        "{}\n\n{}",
-        pv::describe(&report, &[]),
-        fill(
-            &tr("Started on {date} on {dc}."),
-            &[("date", &report.timestamp), ("dc", &report.dc)],
-        )
-    );
-    if let Some(cut) = changes::cut_propagation(interrupted, &report) {
-        body.push_str("\n\n");
-        body.push_str(&cut_text(cut));
-    }
-    let alert = adw::AlertDialog::new(
-        Some(&fill(
-            &tr("Change to settle: {titre}"),
-            &[("titre", &pv::changeset_title(&report.changeset))],
-        )),
-        Some(&body),
-    );
-    alert.add_response("plus-tard", &tr("Later"));
-    alert.add_response("ignorer", &tr("Ignore"));
-    alert.add_response("annuler", &tr("Undo what was done"));
+fn ask(window: &crate::window::Window, settlement: Settlement) {
+    let alert = adw::AlertDialog::new(Some(&settlement.title), Some(&settlement.text));
+    alert.add_response("plus-tard", &settlement.later_label);
+    alert.add_response("ignorer", &settlement.ignore_label);
+    alert.add_response("annuler", &settlement.undo_label);
     alert.set_response_appearance("annuler", adw::ResponseAppearance::Destructive);
-    if complete.is_some() {
-        alert.add_response("terminer", &tr("Complete"));
+    if let Some(label) = &settlement.complete_label {
+        alert.add_response("terminer", label);
         alert.set_response_appearance("terminer", adw::ResponseAppearance::Suggested);
     }
     alert.set_close_response("plus-tard");
     let weak = window.downgrade();
     alert.connect_response(None, move |_, response| {
         let Some(window) = weak.upgrade() else { return };
-        if response == "ignorer" {
-            confirm_ignore(&window, &report);
+        let choice = match response {
+            "ignorer" => Choice::Ignore,
+            "annuler" => Choice::Undo,
+            "terminer" => Choice::Complete,
+            _ => Choice::Later,
+        };
+        if choice == Choice::Ignore {
+            confirm_ignore(&window, settlement.report());
             return;
         }
-        let changeset = match response {
-            "annuler" => changes::inverse(&report, &[], &AppCatalog).ok(),
-            "terminer" => complete.clone(),
-            _ => None,
-        };
-        if let Some(changeset) = changeset {
+        if let Some(changeset) = settlement.changeset(choice) {
             writes::propose(
                 &window,
                 changeset,
                 Options {
-                    resumes: Some(report.id.clone()),
+                    resumes: Some(settlement.report().id.clone()),
                     ..Options::default()
                 },
             );
@@ -625,14 +479,10 @@ fn confirm_ignore(window: &crate::window::Window, report: &Report) {
     let Some(context) = window.write_context() else {
         return;
     };
-    let alert = adw::AlertDialog::new(
-        Some(&tr("Ignore this change?")),
-        Some(&tr(
-            "The entry will no longer be offered; nothing is modified in the directory or on the servers.",
-        )),
-    );
-    alert.add_response("retour", &tr("Cancel"));
-    alert.add_response("ignorer", &tr("Ignore"));
+    let question = hv::ignore_question();
+    let alert = adw::AlertDialog::new(Some(&question.title), Some(&question.text));
+    alert.add_response("retour", &question.cancel_label);
+    alert.add_response("ignorer", &question.ignore_label);
     alert.set_response_appearance("ignorer", adw::ResponseAppearance::Destructive);
     alert.set_default_response(Some("retour"));
     alert.set_close_response("retour");
@@ -643,21 +493,11 @@ fn confirm_ignore(window: &crate::window::Window, report: &Report) {
         }
         let (weak, report, context) = (weak.clone(), report.clone(), context.clone());
         glib::spawn_future_local(async move {
-            let journal = context.journal.clone();
-            let written = gio::spawn_blocking(move || writer::ignore(&journal, &report)).await;
+            let written = gio::spawn_blocking(move || hv::ignore(&context, &report)).await;
             let Some(window) = weak.upgrade() else { return };
             match written {
-                Ok(Ok(_)) => writes::announce(
-                    &window,
-                    &tr("Change ignored, it will no longer be offered."),
-                    None,
-                ),
-                Ok(Err(e)) => writes::show_error(
-                    &window,
-                    &tr("Cannot write the log"),
-                    &context.journal.path.display().to_string(),
-                    &e.to_string(),
-                ),
+                Ok(Ok(notice)) => writes::announce(&window, &notice, None),
+                Ok(Err(error)) => writes::show_message(&window, &error),
                 Err(_) => {}
             }
         });

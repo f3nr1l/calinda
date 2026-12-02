@@ -85,7 +85,7 @@ fn server(lab: &Lab) -> Server {
 /// A bash script on fs1 (`ANNUAIRE_LABO_FS1`, as `labo_shares`).
 fn fs1(script: &str) -> Result<String> {
     let command = std::env::var("ANNUAIRE_LABO_FS1")
-        .unwrap_or_else(|_| "ssh -o BatchMode=yes labadmin@192.168.1.211".into());
+        .unwrap_or_else(|_| "ssh -o BatchMode=yes labadmin@fs1.lab.test".into());
     labo::run(
         Command::new("sh")
             .arg("-c")

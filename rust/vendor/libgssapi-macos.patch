@@ -1,0 +1,364 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 3069b1a..ac94274 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -14,7 +14,7 @@ edition = "2018"
+ name = "libgssapi"
+ version = "0.9.1"
+ authors = ["Eric Stokes <letaris@gmail.com>"]
+-build = false
++build = "build.rs"
+ autolib = false
+ autobins = false
+ autoexamples = false
+diff --git a/build.rs b/build.rs
+new file mode 100644
+index 0000000..d1a1ab2
+--- /dev/null
++++ b/build.rs
+@@ -0,0 +1,17 @@
++// Not in the published crate (vendor/README.md): tells the sources which GSSAPI
++// `libgssapi-sys` binds. On macOS that is GSS.framework (Apple's Heimdal) unless
++// `LIBGSSAPI_IMPL` forces MIT or Heimdal, the variable `libgssapi-sys` itself reads.
++use std::env;
++
++fn main() {
++    println!("cargo:rustc-check-cfg=cfg(apple_gss)");
++    println!("cargo:rerun-if-env-changed=LIBGSSAPI_IMPL");
++    println!("cargo:rerun-if-changed=build.rs");
++    let forced = env::var("LIBGSSAPI_IMPL")
++        .map(|v| v.trim().to_ascii_lowercase())
++        .unwrap_or_default();
++    let macos = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos");
++    if macos && forced != "mit" && forced != "heimdal" {
++        println!("cargo:rustc-cfg=apple_gss");
++    }
++}
+diff --git a/src/context.rs b/src/context.rs
+index 3d6417c..1afe0f9 100644
+--- a/src/context.rs
++++ b/src/context.rs
+@@ -16,10 +16,55 @@ use libgssapi_sys::{
+     GSS_C_QOP_DEFAULT, GSS_C_REPLAY_FLAG, GSS_C_SEQUENCE_FLAG, GSS_C_TRANS_FLAG,
+     GSS_S_COMPLETE, _GSS_C_INDEFINITE, _GSS_S_CONTINUE_NEEDED,
+ };
+-#[cfg(feature = "iov")]
++#[cfg(all(feature = "iov", not(apple_gss)))]
+ use libgssapi_sys::{
+     gss_iov_buffer_desc, gss_unwrap_iov, gss_wrap_iov, gss_wrap_iov_length,
+ };
++#[cfg(all(feature = "iov", apple_gss))]
++use apple_iov::{gss_unwrap_iov, gss_wrap_iov, gss_wrap_iov_length};
++#[cfg(all(feature = "iov", apple_gss))]
++use libgssapi_sys::gss_iov_buffer_desc;
++
++/// GSS.framework has the IOV calls of Heimdal, but its public headers do not declare them
++/// (the types and the buffer constants are there): the library exports them under the
++/// `__ApplePrivate_` prefix. Same signatures as MIT and Heimdal.
++#[cfg(all(feature = "iov", apple_gss))]
++mod apple_iov {
++    use libgssapi_sys::{gss_ctx_id_t, gss_iov_buffer_desc, gss_qop_t, OM_uint32};
++    use std::os::raw::c_int;
++
++    extern "C" {
++        #[link_name = "__ApplePrivate_gss_wrap_iov"]
++        pub fn gss_wrap_iov(
++            minor_status: *mut OM_uint32,
++            context_handle: gss_ctx_id_t,
++            conf_req_flag: c_int,
++            qop_req: gss_qop_t,
++            conf_state: *mut c_int,
++            iov: *mut gss_iov_buffer_desc,
++            iov_count: c_int,
++        ) -> OM_uint32;
++        #[link_name = "__ApplePrivate_gss_unwrap_iov"]
++        pub fn gss_unwrap_iov(
++            minor_status: *mut OM_uint32,
++            context_handle: gss_ctx_id_t,
++            conf_state: *mut c_int,
++            qop_state: *mut gss_qop_t,
++            iov: *mut gss_iov_buffer_desc,
++            iov_count: c_int,
++        ) -> OM_uint32;
++        #[link_name = "__ApplePrivate_gss_wrap_iov_length"]
++        pub fn gss_wrap_iov_length(
++            minor_status: *mut OM_uint32,
++            context_handle: gss_ctx_id_t,
++            conf_req_flag: c_int,
++            qop_req: gss_qop_t,
++            conf_state: *mut c_int,
++            iov: *mut gss_iov_buffer_desc,
++            iov_count: c_int,
++        ) -> OM_uint32;
++    }
++}
+ use libgssapi_sys::{gss_buffer_set_t, gss_inquire_sec_context_by_oid, gss_release_buffer_set};
+ use std::{ffi, os::raw::c_int, ptr, time::Duration};
+ 
+diff --git a/src/credential.rs b/src/credential.rs
+index 28e5c45..c2c141c 100644
+--- a/src/credential.rs
++++ b/src/credential.rs
+@@ -25,10 +25,12 @@ use std::ffi::{CStr, CString};
+ use std::{fmt, ptr, sync::Arc, time::Duration};
+ 
+ #[cfg(feature = "store")]
+-use crate::oid::{Oid, NO_OID};
+-#[cfg(feature = "store")]
++use crate::oid::Oid;
++#[cfg(all(feature = "store", not(apple_gss)))]
++use crate::oid::NO_OID;
++#[cfg(all(feature = "store", not(apple_gss)))]
+ use libgssapi_sys::gss_store_cred;
+-#[cfg(feature = "store")]
++#[cfg(all(feature = "store", not(apple_gss)))]
+ use std::ffi::c_int;
+ 
+ pub(crate) const NO_CRED: gss_cred_id_t = ptr::null_mut();
+@@ -127,7 +129,221 @@ impl fmt::Debug for Cred {
+     }
+ }
+ 
++/// Annuaire patch: GSS.framework says why a password was refused only through
++/// `gss_aapl_initial_cred`, which reports a `CFError`; `gss_acquire_cred_with_password`
++/// answers `GSS_S_NO_CRED` with a null minor status whatever the reason.
++#[cfg(apple_gss)]
++mod apple {
++    use super::*;
++    use crate::oid::GSS_MECH_KRB5;
++    use libgssapi_sys::{gss_aapl_initial_cred, _GSS_S_FAILURE};
++    use std::os::raw::{c_char, c_void};
++
++    type CFRef = *const c_void;
++
++    #[repr(C)]
++    struct Opaque {
++        _private: [u8; 0],
++    }
++
++    /// `kCFStringEncodingUTF8`.
++    const UTF8: u32 = 0x0800_0100;
++
++    // CoreFoundation by hand: a few calls do not justify a binding crate.
++    #[link(name = "CoreFoundation", kind = "framework")]
++    extern "C" {
++        static kCFTypeDictionaryKeyCallBacks: Opaque;
++        static kCFTypeDictionaryValueCallBacks: Opaque;
++        fn CFStringCreateWithBytes(
++            allocator: CFRef,
++            bytes: *const u8,
++            length: isize,
++            encoding: u32,
++            external: u8,
++        ) -> CFRef;
++        fn CFDictionaryCreate(
++            allocator: CFRef,
++            keys: *const CFRef,
++            values: *const CFRef,
++            count: isize,
++            key_callbacks: *const Opaque,
++            value_callbacks: *const Opaque,
++        ) -> CFRef;
++        fn CFErrorCopyDescription(error: CFRef) -> CFRef;
++        fn CFStringGetLength(string: CFRef) -> isize;
++        fn CFStringGetMaximumSizeForEncoding(length: isize, encoding: u32) -> isize;
++        fn CFStringGetCString(
++            string: CFRef,
++            buffer: *mut c_char,
++            size: isize,
++            encoding: u32,
++        ) -> u8;
++        fn CFRelease(object: CFRef);
++    }
++
++    /// Key of the password in the attributes of `gss_aapl_initial_cred`: `kGSSICPassword`,
++    /// a constant string of that name in the headers of GSS.framework.
++    const PASSWORD_KEY: &str = "kGSSICPassword";
++
++    unsafe fn cf_string(text: &str) -> CFRef {
++        CFStringCreateWithBytes(ptr::null(), text.as_ptr(), text.len() as isize, UTF8, 0)
++    }
++
++    unsafe fn text_of(error: CFRef) -> Option<String> {
++        let description = CFErrorCopyDescription(error);
++        if description.is_null() {
++            return None;
++        }
++        let size =
++            CFStringGetMaximumSizeForEncoding(CFStringGetLength(description), UTF8) + 1;
++        let mut buffer = vec![0u8; size.max(1) as usize];
++        let done = CFStringGetCString(description, buffer.as_mut_ptr().cast(), size, UTF8);
++        CFRelease(description);
++        if done == 0 {
++            return None;
++        }
++        let end = buffer.iter().position(|b| *b == 0)?;
++        buffer.truncate(end);
++        String::from_utf8(buffer).ok()
++    }
++
++    /// Called by `gss_iter_creds_f` for each credential, which it gives away, then once
++    /// with none; all of it before `gss_iter_creds_f` returns.
++    unsafe extern "C" fn collect(
++        context: *mut c_void,
++        _mech: libgssapi_sys::gss_OID,
++        cred: gss_cred_id_t,
++    ) {
++        if cred.is_null() || context.is_null() {
++            return;
++        }
++        // Released when dropped.
++        let cred = Cred::from(cred);
++        let valid = cred.lifetime().map_or(false, |left| !left.is_zero());
++        if let (true, Ok(name)) = (valid, cred.name()) {
++            (*context.cast::<Vec<String>>()).push(name.to_string());
++        }
++    }
++
++    pub(super) fn principal_of_realm(realm: &str) -> Option<String> {
++        // `KRB5CCNAME` names one cache: no choice to make, and the list would ignore it.
++        if std::env::var_os("KRB5CCNAME").map_or(false, |name| !name.is_empty()) {
++            return None;
++        }
++        let mut names: Vec<String> = Vec::new();
++        let mut minor = GSS_S_COMPLETE;
++        unsafe {
++            libgssapi_sys::gss_iter_creds_f(
++                &mut minor as *mut OM_uint32,
++                0,
++                GSS_MECH_KRB5.to_c(),
++                (&mut names as *mut Vec<String>).cast(),
++                Some(collect),
++            );
++        }
++        let suffix = format!("@{}", realm);
++        names.into_iter().find(|name| name.ends_with(&suffix))
++    }
++
++    /// The copy of the password held by the `CFString` is released, not erased:
++    /// CoreFoundation gives no way to overwrite it.
++    pub(super) fn initial_cred(
++        name: &Name,
++        password: &str,
++    ) -> Result<Cred, (Error, Option<String>)> {
++        let failure = |major, text| {
++            let major = MajorFlags::from_bits_retain(major);
++            (Error { major, minor: 0 }, text)
++        };
++        unsafe {
++            let key = cf_string(PASSWORD_KEY);
++            let secret = cf_string(password);
++            let attributes = if key.is_null() || secret.is_null() {
++                ptr::null()
++            } else {
++                // The dictionary retains both.
++                CFDictionaryCreate(
++                    ptr::null(),
++                    [key].as_ptr(),
++                    [secret].as_ptr(),
++                    1,
++                    ptr::addr_of!(kCFTypeDictionaryKeyCallBacks),
++                    ptr::addr_of!(kCFTypeDictionaryValueCallBacks),
++                )
++            };
++            for object in [key, secret] {
++                if !object.is_null() {
++                    CFRelease(object);
++                }
++            }
++            if attributes.is_null() {
++                return Err(failure(_GSS_S_FAILURE, None));
++            }
++            let mut cred = ptr::null_mut::<gss_cred_id_struct>();
++            let mut error = ptr::null_mut();
++            let major = gss_aapl_initial_cred(
++                name.to_c(),
++                GSS_MECH_KRB5.to_c(),
++                attributes.cast(),
++                &mut cred as *mut gss_cred_id_t,
++                &mut error,
++            );
++            CFRelease(attributes);
++            let text = if error.is_null() {
++                None
++            } else {
++                let text = text_of(error.cast());
++                CFRelease(error.cast());
++                text
++            };
++            if major == GSS_S_COMPLETE {
++                Ok(Cred::from(cred))
++            } else {
++                Err(failure(major, text))
++            }
++        }
++    }
++}
++
++/// The principal of a Kerberos credential of `realm` in the cache collection, when the
++/// library does not choose a credential by the realm of the service (Annuaire patch).
++/// GSS.framework gives the default credential whatever the target, and fails with
++/// "Server (krbtgt/B@A) unknown" when that one is of another realm: its credentials are
++/// listed (`gss_iter_creds_f`) and the first valid one of the realm named. MIT chooses by
++/// itself among the caches of a collection, hence `None`: acquire the default credential.
++pub fn principal_of_realm(realm: &str) -> Option<String> {
++    #[cfg(apple_gss)]
++    {
++        apple::principal_of_realm(realm)
++    }
++    #[cfg(not(apple_gss))]
++    {
++        let _ = realm;
++        None
++    }
++}
++
+ impl Cred {
++    /// A Kerberos credential of `name` from its password, as `acquire_with_password`
++    /// (Annuaire patch). On failure, also the text of the reason when the library has one
++    /// that the status codes do not carry (GSS.framework: see `apple`); MIT and Heimdal
++    /// say it in the minor status, hence `None`. With GSS.framework the credential is
++    /// already in the cache collection of the session when this returns.
++    pub fn acquire_initial(
++        name: &Name,
++        password: &str,
++    ) -> Result<Cred, (Error, Option<String>)> {
++        #[cfg(apple_gss)]
++        {
++            apple::initial_cred(name, password)
++        }
++        #[cfg(not(apple_gss))]
++        {
++            Cred::acquire_with_password(Some(name), password, None, CredUsage::Initiate, None)
++                .map_err(|e| (e, None))
++        }
++    }
++
+     /// Acquire gssapi credentials for `name` or the default name,
+     /// lasting for `time_req` or as long as possible, for the purpose
+     /// of `usage`, and for use with `desired_mechs` or the default
+@@ -304,8 +520,23 @@ impl Cred {
+         }
+     }
+ 
++    /// GSS.framework has no `gss_store_cred`, and needs none: a credential acquired with a
++    /// password is already in the cache collection of the session, and stays there after
++    /// its release. Nothing is done; `default` is not honoured (the first credential of an
++    /// empty collection is the default one).
++    #[cfg(all(feature = "store", apple_gss))]
++    pub fn store(
++        &self,
++        _overwrite: bool,
++        _default: bool,
++        usage: CredUsage,
++        _desired_mech: Option<&Oid>,
++    ) -> Result<(OidSet, CredUsage), Error> {
++        Ok((OidSet::new()?, usage))
++    }
++
+     /// Store the credential into default credentials cache. See gss_store_cred.
+-    #[cfg(feature = "store")]
++    #[cfg(all(feature = "store", not(apple_gss)))]
+     pub fn store(
+         &self,
+         overwrite: bool,

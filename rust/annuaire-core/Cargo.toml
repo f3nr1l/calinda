@@ -36,6 +36,7 @@ native-tls = "0.2"
 # native-tls): SHA-512, HMAC, CMAC, AES-GCM, AES-CCM.
 # `store`: a ticket obtained by password goes to the cache of the session (R4.2, `kinit`).
 # `iov`: seal and unseal DCE/RPC PDUs in place (J9.6, gss_wrap_iov in DCE style).
+# On macOS both go through GSS.framework, with the adaptations of the patched copy.
 libgssapi = { version = "0.9.1", default-features = false, features = ["store", "iov"] }
 openssl = "0.10"
 # Journal and journaled forms: JSON in the key order of Python (`json.dumps`).

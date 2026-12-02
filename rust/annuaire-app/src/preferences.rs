@@ -19,6 +19,11 @@
 //! Nothing is written at once: each gesture is added to the draft of the family
 //! (`gpo_preferences::Operation`, by uid), which the editor replays on the content read again
 //! when saving (Ctrl+S), through the common preview.
+//!
+//! What these screens decide and remember lives without GTK in `preference_models` (section,
+//! page, dialog of an element, dialog of a filter) and `preference_views` (forms, texts): the
+//! classes below own these models, show what they give and run their blocking steps out of the
+//! main loop.
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
@@ -28,39 +33,18 @@ use std::sync::Arc;
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use annuaire_core::gpo::Part;
-use annuaire_core::gpo_preferences::{self as gp, File, Operation, Principal};
-use annuaire_core::gpp::{self, Common, Document, Element, Family, Filter, Target};
+use annuaire_core::gpo_preferences::{self as gp, Operation};
+use annuaire_core::gpp::{self, Common, Family, Filter, Target};
 use gtk::{gio, glib};
 
-use crate::errors;
 use crate::gpo_editor::{GpoEditor, Section};
-use crate::gpo_editor_views::{
-    Anchor, ContentFile, EditorNode, Modification, NodeData, part_value,
+use crate::gpo_editor_views::{Anchor, ContentFile, EditorNode, Modification, NodeData};
+use crate::preference_models::{
+    self as pm, Effect, ElementEditor, Gesture, Outcome, TargetEditor, TargetInput,
 };
-use crate::i18n::{fill, tr};
 use crate::preference_views::{self as pv, Form};
 use crate::scope::TemplateScope;
 use crate::writes;
-
-pub const SECTION: &str = "preferences";
-
-const PARTS: [Part; 2] = [Part::Computer, Part::User];
-
-fn anchor(family: Family) -> Anchor {
-    match family {
-        Family::Printers => Anchor::PreferencesControlPanel,
-        _ => Anchor::PreferencesWindows,
-    }
-}
-
-fn icon(family: Family) -> &'static str {
-    match family {
-        Family::Drives => "drive-harddisk-symbolic",
-        Family::Printers => "printer-symbolic",
-        Family::Shortcuts => "emblem-symbolic-link-symbolic",
-        Family::Registry => "text-x-generic-symbolic",
-    }
-}
 
 fn escape(text: &str) -> String {
     glib::markup_escape_text(text).to_string()
@@ -72,22 +56,17 @@ fn empty(list: &gtk::ListBox) {
     }
 }
 
-pub fn node_key(part: Part, family: Family) -> String {
-    format!("pref:{}:{}", part_value(part), family.value())
-}
-
 // --- Section of the editor --------------------------------------------------------------------
 
 #[derive(Debug, Default)]
 struct State {
     editor: glib::WeakRef<GpoEditor>,
-    files: HashMap<(Part, Family), File>,
-    drafts: Vec<((Part, Family), Vec<Operation>)>,
+    model: pm::Section,
     pages: HashMap<(Part, Family), PreferencesPage>,
-    netbios: Option<String>,
 }
 
-/// The preferences of both parts: files read, draft by family, pages (`SectionPreferences`).
+/// The preferences of both parts: the model of the section (files read, draft by family) and
+/// the pages (`SectionPreferences`).
 #[derive(Debug)]
 pub struct PreferencesSection {
     me: Weak<PreferencesSection>,
@@ -106,40 +85,17 @@ impl PreferencesSection {
         self.state.borrow().editor.upgrade()
     }
 
-    fn draft(&self, part: Part, family: Family) -> Vec<Operation> {
-        self.state
-            .borrow()
-            .drafts
-            .iter()
-            .find(|(k, _)| *k == (part, family))
-            .map(|(_, ops)| ops.clone())
-            .unwrap_or_default()
-    }
-
-    /// The document of the family with the draft applied (`document`).
-    pub fn document(&self, part: Part, family: Family) -> Document {
-        let base = self
-            .state
-            .borrow()
-            .files
-            .get(&(part, family))
-            .and_then(|f| f.document.clone())
-            .unwrap_or_else(|| gpp::new_document(family));
-        gp::apply(base.clone(), &self.draft(part, family)).unwrap_or(base)
-    }
-
-    pub fn file(&self, part: Part, family: Family) -> Option<File> {
-        self.state.borrow().files.get(&(part, family)).cloned()
-    }
-
+    /// A gesture added to the draft of the family; the editor is told.
     pub fn add_operation(&self, part: Part, family: Family, op: Operation) {
-        {
-            let mut state = self.state.borrow_mut();
-            match state.drafts.iter_mut().find(|(k, _)| *k == (part, family)) {
-                Some((_, ops)) => ops.push(op),
-                None => state.drafts.push(((part, family), vec![op])),
-            }
-        }
+        self.state
+            .borrow_mut()
+            .model
+            .add_operation(part, family, op);
+        self.changed();
+    }
+
+    /// Tells the editor that the draft changed.
+    fn changed(&self) {
         if let Some(editor) = self.editor() {
             editor.changed();
         }
@@ -165,7 +121,8 @@ impl PreferencesSection {
     /// NetBIOS name of the domain (read once), to name the groups and accounts targeted
     /// (`netbios`).
     pub fn netbios(&self, then: Box<dyn FnOnce(String)>) {
-        if let Some(name) = self.state.borrow().netbios.clone() {
+        let known = self.state.borrow().model.netbios().map(str::to_owned);
+        if let Some(name) = known {
             then(name);
             return;
         }
@@ -176,25 +133,18 @@ impl PreferencesSection {
         let me = self.me.clone();
         glib::spawn_future_local(async move {
             let read = gio::spawn_blocking(move || gp::netbios_name(&connection)).await;
-            let name = match read {
-                Ok(Ok(name)) => name,
-                _ => String::new(),
+            let read = read.ok().and_then(Result::ok);
+            let name = match me.upgrade() {
+                Some(section) => section.state.borrow_mut().model.set_netbios(read),
+                None => read.unwrap_or_default(),
             };
-            if let Some(section) = me.upgrade() {
-                section.state.borrow_mut().netbios = Some(name.clone());
-            }
             then(name);
         });
     }
 
     fn banner(&self) {
         let state = self.state.borrow();
-        let documents: Vec<(Part, &Document)> = state
-            .files
-            .iter()
-            .filter_map(|((part, _), f)| f.document.as_ref().map(|d| (*part, d)))
-            .collect();
-        let text = pv::passwords_alert(&documents);
+        let text = state.model.passwords_alert();
         let editor = state.editor.upgrade();
         drop(state);
         if let (false, Some(editor)) = (text.is_empty(), editor) {
@@ -210,36 +160,18 @@ impl PreferencesSection {
 
 impl Section for PreferencesSection {
     fn ident(&self) -> &'static str {
-        SECTION
+        pm::SECTION
     }
 
     fn files(&self) -> Vec<ContentFile> {
-        PARTS
-            .iter()
-            .flat_map(|p| {
-                gp::families(*p)
-                    .into_iter()
-                    .map(move |f| ContentFile::new(*p, &f.path()))
-            })
-            .collect()
+        pm::Section::files()
     }
 
     fn load(&self, editor: &GpoEditor, contents: &HashMap<ContentFile, Option<Vec<u8>>>) {
         let pages: Vec<PreferencesPage> = {
             let mut state = self.state.borrow_mut();
             state.editor.set(Some(editor));
-            state.drafts.clear();
-            for part in PARTS {
-                for f in gp::families(part) {
-                    let content = contents
-                        .get(&ContentFile::new(part, &f.path()))
-                        .cloned()
-                        .flatten();
-                    state
-                        .files
-                        .insert((part, f), gp::file(f, content.as_deref()));
-                }
-            }
+            state.model.load(contents);
             state.pages.values().cloned().collect()
         };
         for page in pages {
@@ -249,24 +181,7 @@ impl Section for PreferencesSection {
     }
 
     fn nodes(&self, part: Part) -> Vec<(Anchor, Vec<EditorNode>)> {
-        let mut out: Vec<(Anchor, Vec<EditorNode>)> = Vec::new();
-        for f in gp::families(part) {
-            let n = self.document(part, f).elements().len();
-            let title = pv::family_name(f);
-            let mut node = EditorNode::new(node_key(part, f), title.clone())
-                .section(SECTION)
-                .icon(icon(f))
-                .data(NodeData::Preferences(part, f));
-            node.accessible = fill(
-                &tr("{titre}, {n} item(s)"),
-                &[("titre", &title), ("n", &n.to_string())],
-            );
-            match out.iter_mut().find(|(a, _)| *a == anchor(f)) {
-                Some((_, list)) => list.push(node),
-                None => out.push((anchor(f), vec![node])),
-            }
-        }
-        out
+        self.state.borrow().model.nodes(part)
     }
 
     fn page(&self, _editor: &GpoEditor, node: &EditorNode) -> gtk::Widget {
@@ -286,36 +201,13 @@ impl Section for PreferencesSection {
     }
 
     fn modifications(&self) -> Vec<Modification> {
-        let drafts = self.state.borrow().drafts.clone();
-        let mut out = Vec::new();
-        for ((part, family), ops) in drafts {
-            if ops.is_empty() {
-                continue;
-            }
-            let before = self
-                .state
-                .borrow()
-                .files
-                .get(&(part, family))
-                .and_then(|f| f.document.clone());
-            let after = self.document(part, family);
-            let (add, remove) = gp::extension_pairs(family, after.elements().is_empty());
-            let lines = pv::remarks_text(family, part, &gp::remarks(before.as_ref(), &after));
-            out.push(Modification {
-                file: ContentFile::new(part, &family.path()),
-                modify: Arc::new(move |current: Option<&[u8]>| gp::replay(family, current, &ops)),
-                extension: add.into_iter().next(),
-                lines,
-                remove_extensions: remove,
-            });
-        }
-        out
+        self.state.borrow().model.modifications()
     }
 
     fn discard(&self) {
         let pages: Vec<PreferencesPage> = {
             let mut state = self.state.borrow_mut();
-            state.drafts.clear();
+            state.model.discard();
             state.pages.values().cloned().collect()
         };
         for page in pages {
@@ -355,8 +247,8 @@ mod page_imp {
         #[template_child]
         pub down_button: TemplateChild<gtk::Button>,
         pub section: OnceCell<Weak<PreferencesSection>>,
-        pub place: Cell<Option<(Part, Family)>>,
-        pub shown: RefCell<Vec<Element>>,
+        /// The list shown and what its buttons allow.
+        pub model: RefCell<Option<pm::Page>>,
     }
 
     impl std::fmt::Debug for PreferencesPage {
@@ -426,15 +318,10 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget;
 }
 
-fn element_row(rank: usize, family: Family, element: &Element) -> adw::ActionRow {
-    let view = pv::row(family, element);
-    let subtitle: Vec<&str> = [view.subtitle.as_str(), view.targeting.as_str()]
-        .into_iter()
-        .filter(|x| !x.is_empty())
-        .collect();
+fn element_row(rank: usize, view: &pm::ElementRow) -> adw::ActionRow {
     let row = adw::ActionRow::builder()
-        .title(escape(&format!("{}. {}", rank + 1, view.title)).as_str())
-        .subtitle(escape(&subtitle.join("\n")).as_str())
+        .title(escape(&view.title).as_str())
+        .subtitle(escape(&view.subtitle).as_str())
         .activatable(true)
         .subtitle_lines(3)
         .build();
@@ -450,24 +337,16 @@ fn element_row(rank: usize, family: Family, element: &Element) -> adw::ActionRow
         .build();
     action.add_css_class("dim-label");
     row.add_suffix(&action);
-    let changed = element.raw.is_none();
-    if changed {
+    if !view.mark.is_empty() {
         let mark = gtk::Label::builder()
-            .label(tr("modified").as_str())
+            .label(view.mark.as_str())
             .valign(gtk::Align::Center)
             .build();
         mark.add_css_class("accent");
         row.add_suffix(&mark);
     }
-    let mut accessible = view.accessible();
-    if changed {
-        accessible.push_str(&tr(", changed"));
-    }
     row.upcast_ref::<gtk::Widget>()
-        .update_property(&[gtk::accessible::Property::Label(&format!(
-            "{}. {accessible}",
-            rank + 1
-        ))]);
+        .update_property(&[gtk::accessible::Property::Label(&view.accessible)]);
     row.set_widget_name(&rank.to_string());
     row
 }
@@ -477,9 +356,10 @@ impl PreferencesPage {
         let page: Self = glib::Object::new();
         let imp = page.imp();
         let _ = imp.section.set(section);
-        imp.place.set(Some((part, family)));
-        imp.group.set_title(&pv::family_name(family));
-        imp.group.set_description(Some(&pv::part_name(part)));
+        let model = pm::Page::new(part, family);
+        imp.group.set_title(&model.title());
+        imp.group.set_description(Some(&model.description()));
+        *imp.model.borrow_mut() = Some(model);
         let shortcuts = gtk::ShortcutController::new();
         type Handler = fn(&PreferencesPage);
         let handlers: [(&str, Handler); 4] = [
@@ -517,19 +397,10 @@ impl PreferencesPage {
         self.imp().section.get().and_then(Weak::upgrade)
     }
 
-    fn place(&self) -> (Part, Family) {
-        self.imp().place.get().expect("set by new")
-    }
-
-    fn chosen(&self) -> Option<(usize, Element)> {
+    /// Rank of the row selected.
+    fn chosen(&self) -> Option<usize> {
         let row = self.imp().list.selected_row()?;
-        let rank = row.widget_name().parse::<usize>().ok()?;
-        self.imp()
-            .shown
-            .borrow()
-            .get(rank)
-            .cloned()
-            .map(|e| (rank, e))
+        row.widget_name().parse::<usize>().ok()
     }
 
     /// List made again from the file read and the draft; `choose`: uid to select again
@@ -539,42 +410,28 @@ impl PreferencesPage {
         let Some(section) = self.section() else {
             return;
         };
-        let (part, family) = self.place();
-        let file = section.file(part, family);
-        match file.as_ref().and_then(|f| f.error.as_ref()) {
-            Some(error) => {
-                imp.banner.set_title(&escape(&fill(
-                    &tr("Unreadable file, cannot be edited here: {erreur}"),
-                    &[("erreur", &pv::error_text(error))],
-                )));
-                imp.banner.set_revealed(true);
-            }
-            None => {
-                let alert = file
-                    .as_ref()
-                    .and_then(|f| f.document.as_ref())
-                    .filter(|d| !d.passwords().is_empty())
-                    .map(|d| pv::passwords_alert(&[(part, d)]))
-                    .unwrap_or_default();
-                imp.banner.set_title(&escape(&alert));
-                imp.banner.set_revealed(!alert.is_empty());
-            }
-        }
-        let choose = choose.or_else(|| self.chosen().map(|(_, e)| e.uid().to_owned()));
+        let chosen = self.chosen();
+        let view = {
+            let state = section.state.borrow();
+            let mut model = imp.model.borrow_mut();
+            let Some(model) = model.as_mut() else {
+                return;
+            };
+            model.refresh(&state.model, choose, chosen)
+        };
+        imp.banner.set_title(&escape(&view.banner));
+        imp.banner.set_revealed(!view.banner.is_empty());
         empty(&imp.list);
-        let document = section.document(part, family);
-        let elements: Vec<Element> = document.elements().into_iter().cloned().collect();
         let mut to_choose = None;
-        for (i, e) in elements.iter().enumerate() {
-            let row = element_row(i, family, e);
+        for (i, r) in view.rows.iter().enumerate() {
+            let row = element_row(i, r);
             imp.list.append(&row);
-            if choose.as_deref() == Some(e.uid()) {
+            if view.choose == Some(i) {
                 to_choose = Some(row);
             }
         }
-        imp.list.set_visible(!elements.is_empty());
-        imp.empty.set_visible(elements.is_empty());
-        *imp.shown.borrow_mut() = elements;
+        imp.list.set_visible(!view.rows.is_empty());
+        imp.empty.set_visible(view.rows.is_empty());
         imp.stack.set_visible_child_name("liste");
         if let Some(row) = to_choose {
             imp.list.select_row(Some(&row));
@@ -588,30 +445,85 @@ impl PreferencesPage {
         let Some(section) = self.section() else {
             return;
         };
-        let (part, family) = self.place();
-        let unreadable = section
-            .file(part, family)
-            .is_some_and(|f| f.error.is_some());
-        let editable = !section.read_only() && !unreadable;
+        let read_only = section.read_only();
         let chosen = self.chosen();
-        let n = imp.shown.borrow().len();
-        imp.add_button.set_sensitive(editable);
-        imp.edit_button.set_sensitive(editable && chosen.is_some());
-        imp.delete_button
-            .set_sensitive(editable && chosen.is_some());
-        imp.up_button
-            .set_sensitive(editable && chosen.as_ref().is_some_and(|(r, _)| *r > 0));
-        imp.down_button
-            .set_sensitive(editable && chosen.as_ref().is_some_and(|(r, _)| r + 1 < n));
+        let buttons = {
+            let state = section.state.borrow();
+            let mut model = imp.model.borrow_mut();
+            let Some(model) = model.as_mut() else {
+                return;
+            };
+            model.update(&state.model, read_only, chosen)
+        };
+        imp.add_button.set_sensitive(buttons.add);
+        imp.edit_button.set_sensitive(buttons.edit);
+        imp.delete_button.set_sensitive(buttons.delete);
+        imp.up_button.set_sensitive(buttons.up);
+        imp.down_button.set_sensitive(buttons.down);
     }
 
     // --- Gestures -----------------------------------------------------------------------------
+
+    /// Runs what the model asks after a gesture.
+    fn effect(&self, effect: Effect) {
+        let Some(section) = self.section() else {
+            return;
+        };
+        match effect {
+            Effect::Nothing => {}
+            Effect::Open(editor) => {
+                let weak = self.downgrade();
+                open_dialog(
+                    self,
+                    &section,
+                    editor,
+                    Box::new(move |operation, choose| {
+                        if let Some(page) = weak.upgrade() {
+                            page.operation(operation, choose);
+                        }
+                    }),
+                );
+            }
+            Effect::Announce(text) => writes::announce(self, &text, None),
+            Effect::Changed { choose, announce } => {
+                section.changed();
+                self.refresh(Some(choose));
+                if let Some(text) = announce {
+                    writes::announce(self, &text, None);
+                }
+            }
+        }
+    }
+
+    fn gesture(&self, gesture: Gesture) {
+        let Some(section) = self.section() else {
+            return;
+        };
+        let chosen = self.chosen();
+        let effect = {
+            let mut state = section.state.borrow_mut();
+            let model = self.imp().model.borrow();
+            let Some(model) = model.as_ref() else {
+                return;
+            };
+            model.gesture(&mut state.model, gesture, chosen)
+        };
+        self.effect(effect);
+    }
 
     fn operation(&self, op: Operation, choose: String) {
         let Some(section) = self.section() else {
             return;
         };
-        let (part, family) = self.place();
+        let place = self
+            .imp()
+            .model
+            .borrow()
+            .as_ref()
+            .map(|m| (m.part(), m.family()));
+        let Some((part, family)) = place else {
+            return;
+        };
         section.add_operation(part, family, op);
         self.refresh(Some(choose));
     }
@@ -620,121 +532,49 @@ impl PreferencesPage {
         if !self.imp().add_button.is_sensitive() {
             return;
         }
-        let Some(section) = self.section() else {
-            return;
-        };
-        let (part, family) = self.place();
-        let weak = self.downgrade();
-        open_dialog(
-            self,
-            &section,
-            part,
-            family,
-            None,
-            Box::new(move |element| {
-                if let Some(page) = weak.upgrade() {
-                    let uid = element.uid().to_owned();
-                    page.operation(Operation::Add(element), uid);
-                }
-            }),
-        );
+        self.gesture(Gesture::Add);
     }
 
     fn edit(&self) {
-        let Some((_, element)) = self.chosen() else {
-            return;
-        };
         if !self.imp().edit_button.is_sensitive() {
             return;
         }
-        let Some(section) = self.section() else {
-            return;
-        };
-        let (part, family) = self.place();
-        if !element.editable(family.description()) {
-            writes::announce(
-                self,
-                &tr("This item cannot be edited here (type managed by the GPMC)."),
-                None,
-            );
-            return;
-        }
-        let uid = element.uid().to_owned();
-        let weak = self.downgrade();
-        open_dialog(
-            self,
-            &section,
-            part,
-            family,
-            Some(element),
-            Box::new(move |new| {
-                if let Some(page) = weak.upgrade() {
-                    page.operation(
-                        Operation::Replace {
-                            uid: uid.clone(),
-                            element: new,
-                        },
-                        uid.clone(),
-                    );
-                }
-            }),
-        );
+        self.gesture(Gesture::Edit);
     }
 
     fn delete(&self) {
-        let Some((rank, element)) = self.chosen() else {
-            return;
-        };
         if !self.imp().delete_button.is_sensitive() {
             return;
         }
-        let shown = self.imp().shown.borrow().clone();
-        let mut next = shown
-            .get((rank + 1).min(shown.len().saturating_sub(1)))
-            .map(|e| e.uid().to_owned())
-            .unwrap_or_default();
-        if next == element.uid() && rank > 0 {
-            next = shown
-                .get(rank - 1)
-                .map(|e| e.uid().to_owned())
-                .unwrap_or_default();
-        }
-        self.operation(
-            Operation::Remove {
-                uid: element.uid().to_owned(),
-            },
-            next,
-        );
-        writes::announce(
-            self,
-            &fill(
-                &tr("“{nom}” removed in the draft (Ctrl+S saves)."),
-                &[("nom", element.name())],
-            ),
-            None,
-        );
+        self.gesture(Gesture::Delete);
     }
 
     fn shift(&self, offset: isize) {
-        let Some((_, element)) = self.chosen() else {
+        let Some(section) = self.section() else {
             return;
         };
-        let uid = element.uid().to_owned();
-        self.operation(
-            Operation::Shift {
-                uid: uid.clone(),
-                offset,
-            },
-            uid,
-        );
+        let chosen = self.chosen();
+        let effect = {
+            let mut state = section.state.borrow_mut();
+            let model = self.imp().model.borrow();
+            let Some(model) = model.as_ref() else {
+                return;
+            };
+            model.shift(&mut state.model, chosen, offset)
+        };
+        self.effect(effect);
     }
 
     // --- Trials -------------------------------------------------------------------------------
 
     /// The key of the node of the page (trials).
     pub fn trial_key(&self) -> String {
-        let (part, family) = self.place();
-        node_key(part, family)
+        self.imp()
+            .model
+            .borrow()
+            .as_ref()
+            .map(pm::Page::key)
+            .unwrap_or_default()
     }
 
     /// The rows shown (trials).
@@ -773,17 +613,17 @@ impl PreferencesPage {
 
 // --- Dialogs of an element ------------------------------------------------------------------------
 
-/// What follows « Continue »: the element made.
-type Done = Box<dyn Fn(Element)>;
+/// What follows « Continue »: the operation to add to the draft, the uid to choose in the
+/// list.
+type Done = Box<dyn Fn(Operation, String)>;
 
-/// What the four dialogs share: section, part, element changed, filters (`_DialogueElement`).
+/// What the four dialogs share: section, model of the dialog (part, element changed,
+/// filters) (`_DialogueElement`).
 #[derive(Default)]
 pub struct Shared {
     section: OnceCell<Weak<PreferencesSection>>,
-    part: Cell<Option<Part>>,
-    old: RefCell<Option<Element>>,
+    editor: RefCell<Option<ElementEditor>>,
     done: RefCell<Option<Done>>,
-    filters: RefCell<Vec<Filter>>,
     ready: Cell<bool>,
 }
 
@@ -809,7 +649,6 @@ struct Widgets {
 
 /// A dialog of an element: what each family provides (`_lire`, `_remplir`, `_champs`).
 trait ElementDialog: IsA<adw::Dialog> + IsA<gtk::Widget> + Clone + 'static {
-    const FAMILY: Family;
     fn shared(&self) -> &Shared;
     fn widgets(&self) -> Widgets;
     fn fill_form(&self, form: &Form);
@@ -828,17 +667,13 @@ fn weak_of<D: ElementDialog>(d: &D) -> glib::WeakRef<D> {
 }
 
 fn combo_choose(combo: &adw::ComboRow, values: &[&str], value: &str) {
-    let rank = values.iter().position(|v| *v == value).unwrap_or(0);
-    combo.set_selected(u32::try_from(rank).unwrap_or(0));
+    combo.set_selected(u32::try_from(pm::choice_rank(values, value)).unwrap_or(0));
 }
 
 fn combo_value(combo: &adw::ComboRow, values: &[&str]) -> String {
     usize::try_from(combo.selected())
-        .ok()
-        .and_then(|i| values.get(i))
-        .copied()
+        .map(|rank| pm::choice_value(values, rank))
         .unwrap_or_default()
-        .to_owned()
 }
 
 fn action_of<D: ElementDialog>(d: &D) -> String {
@@ -859,34 +694,26 @@ fn common_of<D: ElementDialog>(d: &D) -> Common {
 fn prepare<D: ElementDialog>(
     d: &D,
     section: &Rc<PreferencesSection>,
-    part: Part,
-    element: Option<Element>,
+    editor: ElementEditor,
     done: Done,
 ) {
     let shared = d.shared();
     let _ = shared.section.set(Rc::downgrade(section));
-    shared.part.set(Some(part));
-    *shared.filters.borrow_mut() = element.as_ref().map(Element::filters).unwrap_or_default();
     *shared.done.borrow_mut() = Some(done);
     let w = d.widgets();
-    w.title.set_subtitle(&pv::part_name(part));
-    let form = pv::form(D::FAMILY, element.as_ref(), part);
-    let action = gpp::ACTIONS
-        .iter()
-        .position(|a| *a == form.action())
-        .unwrap_or(2);
+    w.title.set_subtitle(&editor.subtitle());
+    let form = editor.form();
+    let action = editor.action_rank();
+    let common = editor.common();
+    *shared.editor.borrow_mut() = Some(editor);
     w.action_combo
         .set_selected(u32::try_from(action).unwrap_or(2));
     d.fill_form(&form);
-    let common = element
-        .as_ref()
-        .map_or_else(Common::default, Element::common);
     w.description_entry.set_text(&common.description);
     w.stop_switch.set_active(!common.ignore_errors);
     w.context_switch.set_active(common.user_context);
     w.remove_switch.set_active(common.remove_when_not_applied);
     w.disabled_switch.set_active(common.disabled);
-    *shared.old.borrow_mut() = element;
     let group = gio::SimpleActionGroup::new();
     let action = gio::SimpleAction::new("cible", Some(glib::VariantTy::STRING));
     let weak = weak_of(d);
@@ -906,41 +733,44 @@ fn prepare<D: ElementDialog>(
 fn show_targets<D: ElementDialog>(d: &D) {
     let list = d.widgets().targets_list;
     empty(&list);
-    let filters = d.shared().filters.borrow().clone();
-    let texts = pv::filters_texts(&filters);
-    for (i, (text, f)) in texts.iter().zip(&filters).enumerate() {
+    let rows = d
+        .shared()
+        .editor
+        .borrow()
+        .as_ref()
+        .map(ElementEditor::targets)
+        .unwrap_or_default();
+    for (i, target) in rows.iter().enumerate() {
         let row = adw::ActionRow::builder()
-            .title(escape(text).as_str())
+            .title(escape(&target.text).as_str())
             .title_lines(0)
             .build();
-        if matches!(f, Filter::Raw(_)) {
-            row.set_subtitle(&tr("Cannot be edited here, kept as is"));
-        } else {
+        if target.removable {
             let button = gtk::Button::builder()
                 .icon_name("user-trash-symbolic")
                 .valign(gtk::Align::Center)
-                .tooltip_text(tr("Remove this filter").as_str())
+                .tooltip_text(pm::remove_filter_text().as_str())
                 .build();
             button.add_css_class("flat");
-            button.update_property(&[gtk::accessible::Property::Label(&tr("Remove this filter"))]);
+            button.update_property(&[gtk::accessible::Property::Label(&pm::remove_filter_text())]);
             let weak = weak_of(d);
             button.connect_clicked(move |_| {
                 if let Some(d) = weak.upgrade() {
-                    let mut filters = d.shared().filters.borrow_mut();
-                    if i < filters.len() {
-                        filters.remove(i);
+                    if let Some(editor) = d.shared().editor.borrow_mut().as_mut() {
+                        editor.remove_filter(i);
                     }
-                    drop(filters);
                     show_targets(&d);
                 }
             });
             row.add_suffix(&button);
+        } else {
+            row.set_subtitle(&target.note);
         }
         list.append(&row);
     }
-    if filters.is_empty() {
+    if rows.is_empty() {
         let row = adw::ActionRow::builder()
-            .title(tr("No filter").as_str())
+            .title(pm::no_filter_text().as_str())
             .build();
         row.add_css_class("dim-label");
         list.append(&row);
@@ -949,25 +779,34 @@ fn show_targets<D: ElementDialog>(d: &D) {
 
 fn new_target<D: ElementDialog>(d: &D, target: Target) {
     let shared = d.shared();
-    let (Some(section), Some(part)) = (
-        shared.section.get().and_then(Weak::upgrade),
-        shared.part.get(),
-    ) else {
+    let Some(section) = shared.section.get().and_then(Weak::upgrade) else {
         return;
     };
+    if shared.editor.borrow().is_none() {
+        return;
+    }
     let weak = weak_of(d);
     let parent = d.clone();
     let s = section.clone();
     section.netbios(Box::new(move |netbios| {
+        let model = parent
+            .shared()
+            .editor
+            .borrow()
+            .as_ref()
+            .map(|editor| editor.new_target(target, netbios));
+        let Some(model) = model else {
+            return;
+        };
         let weak = weak.clone();
         TargetDialog::new(
             &s,
-            part,
-            target,
-            netbios,
+            model,
             Box::new(move |f| {
                 if let Some(d) = weak.upgrade() {
-                    d.shared().filters.borrow_mut().push(f);
+                    if let Some(editor) = d.shared().editor.borrow_mut().as_mut() {
+                        editor.add_filter(f);
+                    }
                     show_targets(&d);
                 }
             }),
@@ -976,12 +815,15 @@ fn new_target<D: ElementDialog>(d: &D, target: Target) {
     }));
 }
 
-fn problems<D: ElementDialog>(d: &D) -> Vec<pv::Problem> {
-    let action = action_of(d);
-    let part = d.shared().part.get().unwrap_or(Part::User);
-    let mut out = pv::validate(&d.read_form(&action), part);
-    out.extend(pv::validate_common(&common_of(d), &action));
-    out
+/// What prevents continuing with the fields as they are.
+fn check<D: ElementDialog>(d: &D) -> pm::Check {
+    let form = d.read_form(&action_of(d));
+    d.shared()
+        .editor
+        .borrow()
+        .as_ref()
+        .map(|editor| editor.check(&form, &common_of(d)))
+        .unwrap_or_default()
 }
 
 fn changed<D: ElementDialog>(d: &D) {
@@ -989,48 +831,41 @@ fn changed<D: ElementDialog>(d: &D) {
         return;
     }
     d.update_family();
-    let problems = problems(d);
+    let check = check(d);
     for (name, widget) in d.fields() {
-        if problems.iter().any(|p| p.field == name) {
+        if check.in_error(name) {
             widget.add_css_class("error");
         } else {
             widget.remove_css_class("error");
         }
     }
-    let text: Vec<&str> = problems.iter().map(|p| p.message.as_str()).collect();
+    let text = check.message();
     let w = d.widgets();
-    w.message.set_label(&text.join("\n"));
+    w.message.set_label(&text);
     w.message.set_visible(!text.is_empty());
-    w.continue_button.set_sensitive(problems.is_empty());
+    w.continue_button.set_sensitive(check.ok());
 }
 
 fn proceed<D: ElementDialog>(d: &D) {
-    if !problems(d).is_empty() {
-        return;
-    }
     let shared = d.shared();
-    let old = shared.old.borrow().clone();
-    let filters = shared.filters.borrow().clone();
-    let made = pv::to_element(
-        D::FAMILY,
-        &d.read_form(&action_of(d)),
-        &common_of(d),
-        &filters,
-        old.as_ref(),
-        &annuaire_core::gpo_write::new_guid(),
-        gpp::now(),
-    );
-    let element = match made {
-        Ok(e) => e,
-        Err(e) => {
-            writes::show_error(d, &tr("Item rejected"), &e, "");
-            return;
+    let form = d.read_form(&action_of(d));
+    let outcome = shared
+        .editor
+        .borrow()
+        .as_ref()
+        .map(|editor| editor.proceed(&form, &common_of(d)));
+    match outcome {
+        None | Some(Outcome::Refused) => {}
+        Some(Outcome::Rejected { title, message }) => {
+            writes::show_error(d, &title, &message, "");
         }
-    };
-    let done = shared.done.take();
-    d.upcast_ref::<adw::Dialog>().close();
-    if let Some(done) = done {
-        done(element);
+        Some(Outcome::Done { operation, choose }) => {
+            let done = shared.done.take();
+            d.upcast_ref::<adw::Dialog>().close();
+            if let Some(done) = done {
+                done(operation, choose);
+            }
+        }
     }
 }
 
@@ -1252,24 +1087,17 @@ element_dialog!(
     }
 );
 
-const LETTERS: [&str; 26] = [
-    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S",
-    "T", "U", "V", "W", "X", "Y", "Z",
-];
-
 impl ElementDialog for DriveDialog {
     fn trial_field(&self, field: &str, value: &str) -> bool {
         let imp = self.imp();
         match field {
             "chemin" => imp.path_entry.set_text(value),
             "libelle" => imp.label_entry.set_text(value),
-            "lettre" => combo_choose(&imp.letter_combo, &LETTERS, value),
+            "lettre" => combo_choose(&imp.letter_combo, &pm::LETTERS, value),
             _ => return false,
         }
         true
     }
-
-    const FAMILY: Family = Family::Drives;
 
     fn shared(&self) -> &Shared {
         &self.imp().shared
@@ -1284,7 +1112,7 @@ impl ElementDialog for DriveDialog {
         let imp = self.imp();
         imp.path_entry.set_text(&f.path);
         imp.label_entry.set_text(&f.label);
-        combo_choose(&imp.letter_combo, &LETTERS, &f.letter.to_uppercase());
+        combo_choose(&imp.letter_combo, &pm::LETTERS, &f.letter.to_uppercase());
         imp.first_available_switch.set_active(f.first_free);
         imp.reconnect_switch.set_active(f.reconnect);
         combo_choose(&imp.this_drive_combo, &pv::DISPLAY, &f.this_drive);
@@ -1296,7 +1124,7 @@ impl ElementDialog for DriveDialog {
         Form::Drive(pv::DriveForm {
             action: action.to_owned(),
             path: imp.path_entry.text().to_string(),
-            letter: combo_value(&imp.letter_combo, &LETTERS),
+            letter: combo_value(&imp.letter_combo, &pm::LETTERS),
             first_free: imp.first_available_switch.is_active(),
             label: imp.label_entry.text().to_string(),
             reconnect: imp.reconnect_switch.is_active(),
@@ -1326,8 +1154,6 @@ impl ElementDialog for PrinterDialog {
         }
         true
     }
-
-    const FAMILY: Family = Family::Printers;
 
     fn shared(&self) -> &Shared {
         &self.imp().shared
@@ -1361,7 +1187,7 @@ impl ElementDialog for PrinterDialog {
             delete_all: imp.delete_all_switch.is_active(),
             location: imp.location_entry.text().to_string(),
             comment: imp.comment_entry.text().to_string(),
-            port: imp.port_entry.text().trim().to_owned(),
+            port: imp.port_entry.text().to_string(),
             reconnect: imp.reconnect_switch.is_active(),
             delete_port: imp.delete_port_switch.is_active(),
         })
@@ -1388,8 +1214,6 @@ impl ElementDialog for ShortcutDialog {
         }
         true
     }
-
-    const FAMILY: Family = Family::Shortcuts;
 
     fn shared(&self) -> &Shared {
         &self.imp().shared
@@ -1425,7 +1249,7 @@ impl ElementDialog for ShortcutDialog {
             window: combo_value(&imp.window_combo, &pv::WINDOWS),
             comment: imp.comment_entry.text().to_string(),
             icon: imp.icon_entry.text().to_string(),
-            icon_index: imp.index_entry.text().trim().to_owned(),
+            icon_index: imp.index_entry.text().to_string(),
         })
     }
 
@@ -1458,8 +1282,6 @@ impl ElementDialog for RegistryDialog {
         true
     }
 
-    const FAMILY: Family = Family::Registry;
-
     fn shared(&self) -> &Shared {
         &self.imp().shared
     }
@@ -1476,7 +1298,7 @@ impl ElementDialog for RegistryDialog {
         imp.default_value_switch.set_active(f.default);
         imp.name_entry.set_text(&f.name);
         combo_choose(&imp.type_combo, &pv::REGISTRY_TYPES, &f.rtype);
-        if f.rtype == "REG_MULTI_SZ" {
+        if pm::registry_layout(&f.rtype, f.default).multiple {
             imp.multi_text.buffer().set_text(&f.data);
         } else {
             imp.data_entry.set_text(&f.data);
@@ -1488,7 +1310,8 @@ impl ElementDialog for RegistryDialog {
     fn read_form(&self, action: &str) -> Form {
         let imp = self.imp();
         let rtype = combo_value(&imp.type_combo, &pv::REGISTRY_TYPES);
-        let data = if rtype == "REG_MULTI_SZ" {
+        let default = imp.default_value_switch.is_active();
+        let data = if pm::registry_layout(&rtype, default).multiple {
             let buffer = imp.multi_text.buffer();
             buffer
                 .text(&buffer.start_iter(), &buffer.end_iter(), false)
@@ -1501,7 +1324,7 @@ impl ElementDialog for RegistryDialog {
             hive: combo_value(&imp.hive_combo, &pv::HIVES),
             key: imp.key_entry.text().to_string(),
             name: imp.name_entry.text().to_string(),
-            default: imp.default_value_switch.is_active(),
+            default,
             rtype,
             data,
             decimal: imp.decimal_switch.is_active(),
@@ -1511,13 +1334,11 @@ impl ElementDialog for RegistryDialog {
     fn update_family(&self) {
         let imp = self.imp();
         let rtype = combo_value(&imp.type_combo, &pv::REGISTRY_TYPES);
-        let multiple = rtype == "REG_MULTI_SZ";
-        imp.multiple_group.set_visible(multiple);
-        imp.data_entry.set_visible(!multiple);
-        imp.decimal_switch
-            .set_visible(rtype == "REG_DWORD" || rtype == "REG_QWORD");
-        imp.name_entry
-            .set_sensitive(!imp.default_value_switch.is_active());
+        let layout = pm::registry_layout(&rtype, imp.default_value_switch.is_active());
+        imp.multiple_group.set_visible(layout.multiple);
+        imp.data_entry.set_visible(!layout.multiple);
+        imp.decimal_switch.set_visible(layout.decimal);
+        imp.name_entry.set_sensitive(layout.name);
     }
 
     fn fields(&self) -> Vec<(&'static str, gtk::Widget)> {
@@ -1534,27 +1355,25 @@ impl ElementDialog for RegistryDialog {
 fn open_dialog(
     parent: &impl IsA<gtk::Widget>,
     section: &Rc<PreferencesSection>,
-    part: Part,
-    family: Family,
-    element: Option<Element>,
+    editor: ElementEditor,
     done: Done,
 ) {
-    match family {
+    match editor.family() {
         Family::Drives => {
             let d: DriveDialog = glib::Object::new();
-            prepare(&d, section, part, element, done);
+            prepare(&d, section, editor, done);
             d.present(Some(parent));
             crate::a11y::name_menus(&d); // the content is in the tree once presented
         }
         Family::Printers => {
             let d: PrinterDialog = glib::Object::new();
-            prepare(&d, section, part, element, done);
+            prepare(&d, section, editor, done);
             d.present(Some(parent));
             crate::a11y::name_menus(&d); // the content is in the tree once presented
         }
         Family::Shortcuts => {
             let d: ShortcutDialog = glib::Object::new();
-            prepare(&d, section, part, element, done);
+            prepare(&d, section, editor, done);
             d.present(Some(parent));
             crate::a11y::name_menus(&d); // the content is in the tree once presented
         }
@@ -1566,7 +1385,7 @@ fn open_dialog(
                     changed(&d);
                 }
             });
-            prepare(&d, section, part, element, done);
+            prepare(&d, section, editor, done);
             d.present(Some(parent));
             crate::a11y::name_menus(&d); // the content is in the tree once presented
         }
@@ -1574,15 +1393,6 @@ fn open_dialog(
 }
 
 // --- Targeting filter -----------------------------------------------------------------------------
-
-fn target_title(target: Target) -> String {
-    match target {
-        Target::Group => tr("Security group"),
-        Target::Ou => tr("Organizational unit"),
-        Target::Computer => tr("Computer name"),
-        Target::User => tr("User"),
-    }
-}
 
 /// What follows « Continue »: the filter made.
 type FilterDone = Box<dyn Fn(Filter)>;
@@ -1622,12 +1432,9 @@ mod target_imp {
         #[template_child]
         pub direct_switch: TemplateChild<adw::SwitchRow>,
         pub section: OnceCell<Weak<PreferencesSection>>,
-        pub target: Cell<Option<Target>>,
-        pub netbios: RefCell<String>,
+        /// Target, results of the search, result chosen.
+        pub model: RefCell<Option<TargetEditor>>,
         pub done: RefCell<Option<FilterDone>>,
-        pub chosen: RefCell<Option<Principal>>,
-        pub found: RefCell<Vec<Principal>>,
-        pub generation: Cell<u64>,
     }
 
     impl std::fmt::Debug for TargetDialog {
@@ -1683,143 +1490,103 @@ glib::wrapper! {
 }
 
 impl TargetDialog {
-    fn new(
-        section: &Rc<PreferencesSection>,
-        part: Part,
-        target: Target,
-        netbios: String,
-        done: FilterDone,
-    ) -> Self {
+    fn new(section: &Rc<PreferencesSection>, model: TargetEditor, done: FilterDone) -> Self {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
         let _ = imp.section.set(Rc::downgrade(section));
-        imp.target.set(Some(target));
-        *imp.netbios.borrow_mut() = netbios;
         *imp.done.borrow_mut() = Some(done);
-        imp.title.set_subtitle(&target_title(target));
-        let typed = target == Target::Computer;
-        imp.search_group.set_visible(!typed);
-        imp.computer_group.set_visible(typed);
-        imp.chosen_row.set_visible(!typed);
-        imp.computer_switch
-            .set_visible(matches!(target, Target::Group | Target::Ou));
-        imp.computer_switch.set_active(part == Part::Computer);
-        imp.direct_switch.set_visible(target == Target::Ou);
+        imp.title.set_subtitle(&model.title());
+        let layout = model.layout();
+        *imp.model.borrow_mut() = Some(model);
+        imp.search_group.set_visible(!layout.typed);
+        imp.computer_group.set_visible(layout.typed);
+        imp.chosen_row.set_visible(!layout.typed);
+        imp.computer_switch.set_visible(layout.for_computer);
+        imp.computer_switch.set_active(layout.for_computer_set);
+        imp.direct_switch.set_visible(layout.direct);
         let weak = dialog.downgrade();
         imp.candidates_list.connect_row_activated(move |_, row| {
             if let Some(d) = weak.upgrade() {
                 d.candidate(row);
             }
         });
-        if typed {
+        if layout.typed {
             dialog.set_focus(Some(&*imp.computer_entry));
         }
         dialog
     }
 
-    fn target(&self) -> Target {
-        self.imp().target.get().unwrap_or(Target::Group)
+    fn typed(&self) -> bool {
+        self.imp()
+            .model
+            .borrow()
+            .as_ref()
+            .is_some_and(|m| m.layout().typed)
     }
 
     fn search(&self) {
         let imp = self.imp();
-        imp.generation.set(imp.generation.get() + 1);
-        let generation = imp.generation.get();
         empty(&imp.candidates_list);
         imp.candidates_list.set_visible(false);
-        let text = imp.search_entry.text().trim().to_owned();
         let section = imp.section.get().and_then(Weak::upgrade);
         let connection = section.as_ref().and_then(|s| s.connection());
-        let (Some(connection), false) = (connection, text.is_empty()) else {
+        let search = imp
+            .model
+            .borrow_mut()
+            .as_mut()
+            .and_then(|m| m.begin_search(&imp.search_entry.text(), connection.is_some()));
+        let (Some(search), Some(connection)) = (search, connection) else {
             imp.count.set_label("");
             return;
         };
         let domain = section.map(|s| s.domain()).unwrap_or_default();
-        imp.count.set_label(&tr("Searching…"));
-        let target = self.target();
+        imp.count.set_label(&TargetEditor::searching_text());
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let read =
-                gio::spawn_blocking(move || gp::search_principals(&connection, target, &text))
-                    .await;
+            let generation = search.generation;
+            let read = gio::spawn_blocking(move || search.run(&connection)).await;
             let Some(d) = weak.upgrade() else { return };
             let imp = d.imp();
-            if generation != imp.generation.get() {
-                return;
+            let Ok(answer) = read else { return };
+            let shown = imp
+                .model
+                .borrow_mut()
+                .as_mut()
+                .and_then(|m| m.end_search(generation, answer, &domain));
+            let Some(shown) = shown else { return };
+            for x in &shown.rows {
+                let row = adw::ActionRow::builder()
+                    .title(escape(&x.name).as_str())
+                    .subtitle(escape(&x.dn).as_str())
+                    .activatable(true)
+                    .build();
+                imp.candidates_list.append(&row);
             }
-            match read {
-                Ok(Ok(None)) => imp
-                    .count
-                    .set_label(&tr("Too many results: refine the search.")),
-                Ok(Ok(Some(found))) => {
-                    for x in found.iter().take(20) {
-                        let row = adw::ActionRow::builder()
-                            .title(escape(&x.name).as_str())
-                            .subtitle(escape(&x.dn).as_str())
-                            .activatable(true)
-                            .build();
-                        imp.candidates_list.append(&row);
-                    }
-                    imp.candidates_list.set_visible(!found.is_empty());
-                    imp.count.set_label(&if found.is_empty() {
-                        tr("No results.")
-                    } else {
-                        fill(
-                            &tr("{n} result(s); Enter on a row chooses it."),
-                            &[("n", &found.len().to_string())],
-                        )
-                    });
-                    *imp.found.borrow_mut() = found;
-                }
-                Ok(Err(failure)) => imp
-                    .count
-                    .set_label(&errors::failure_problem(&failure, &domain).message),
-                Err(_) => {}
-            }
+            imp.candidates_list.set_visible(!shown.rows.is_empty());
+            imp.count.set_label(&shown.count);
         });
-    }
-
-    fn name_of(&self, x: &Principal) -> String {
-        if self.target() == Target::Ou {
-            return x.dn.clone();
-        }
-        let account = if x.account.is_empty() {
-            &x.name
-        } else {
-            &x.account
-        };
-        let netbios = self.imp().netbios.borrow();
-        if netbios.is_empty() {
-            account.clone()
-        } else {
-            format!("{netbios}\\{account}")
-        }
     }
 
     fn candidate(&self, row: &gtk::ListBoxRow) {
         let imp = self.imp();
-        let Some(x) = usize::try_from(row.index())
+        let chosen = usize::try_from(row.index())
             .ok()
-            .and_then(|i| imp.found.borrow().get(i).cloned())
-        else {
+            .and_then(|i| imp.model.borrow_mut().as_mut().and_then(|m| m.choose(i)));
+        let Some(name) = chosen else {
             return;
         };
-        imp.chosen_row.set_subtitle(&escape(&self.name_of(&x)));
-        *imp.chosen.borrow_mut() = Some(x);
+        imp.chosen_row.set_subtitle(&escape(&name));
         self.changed();
         imp.continue_button.grab_focus();
     }
 
     fn changed(&self) {
         let imp = self.imp();
-        let ok = if self.target() == Target::Computer {
-            !imp.computer_entry.text().trim().is_empty()
-        } else {
-            imp.chosen
-                .borrow()
-                .as_ref()
-                .is_some_and(|x| self.target() == Target::Ou || x.sid.is_some())
-        };
+        let ok = imp
+            .model
+            .borrow()
+            .as_ref()
+            .is_some_and(|m| m.can_continue(&imp.computer_entry.text()));
         imp.continue_button.set_sensitive(ok);
     }
 
@@ -1827,13 +1594,18 @@ impl TargetDialog {
     /// false if nothing could be chosen (trials).
     pub async fn trial_choose(&self, text: &str) -> bool {
         let imp = self.imp();
-        if self.target() == Target::Computer {
+        if self.typed() {
             imp.computer_entry.set_text(text);
         } else {
             imp.search_entry.set_text(text);
             self.search();
             for _ in 0..500 {
-                if !imp.found.borrow().is_empty() {
+                let found = imp
+                    .model
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|m| !m.found().is_empty());
+                if found {
                     break;
                 }
                 glib::timeout_future(std::time::Duration::from_millis(10)).await;
@@ -1855,34 +1627,17 @@ impl TargetDialog {
         if !imp.continue_button.is_sensitive() {
             return;
         }
-        let not = imp.not_switch.is_active();
-        let or = imp.ou_switch.is_active();
-        let computer = imp.computer_switch.is_active();
-        let chosen = imp.chosen.borrow().clone();
-        let f = match (self.target(), chosen) {
-            (Target::Computer, _) => pv::computer_filter(
-                imp.computer_entry.text().trim(),
-                imp.dns_switch.is_active(),
-                not,
-                or,
-            ),
-            (_, None) => return,
-            (Target::Group, Some(x)) => pv::group_filter(
-                &self.name_of(&x),
-                x.sid.as_deref().unwrap_or_default(),
-                computer,
-                not,
-                or,
-            ),
-            (Target::Ou, Some(x)) => {
-                pv::ou_filter(&x.dn, computer, imp.direct_switch.is_active(), not, or)
-            }
-            (Target::User, Some(x)) => pv::user_filter(
-                &self.name_of(&x),
-                x.sid.as_deref().unwrap_or_default(),
-                not,
-                or,
-            ),
+        let input = TargetInput {
+            computer: imp.computer_entry.text().to_string(),
+            dns: imp.dns_switch.is_active(),
+            not: imp.not_switch.is_active(),
+            or: imp.ou_switch.is_active(),
+            for_computer: imp.computer_switch.is_active(),
+            direct: imp.direct_switch.is_active(),
+        };
+        let made = imp.model.borrow().as_ref().and_then(|m| m.filter(&input));
+        let Some(f) = made else {
+            return;
         };
         let done = imp.done.take();
         self.close();

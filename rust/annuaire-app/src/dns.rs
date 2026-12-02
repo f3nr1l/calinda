@@ -31,25 +31,23 @@
 //! written chosen again.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use annuaire_codecs::dns_record;
 use annuaire_core::cache::Source;
-use annuaire_core::changes::{Operation, Report, dn_key, parent_dn};
+use annuaire_core::changes::Report;
 use annuaire_core::dns::{self as core_dns, Node, ROOT, Zone};
-use annuaire_core::dns_write::{self, PrepareError, Request};
 use futures_util::StreamExt;
 use gtk::{gio, glib};
 
-use crate::catalog::AppCatalog;
-use crate::dns_views::{self as dv, Branch, RecordLine, Written};
+use crate::dns_form as df;
+use crate::dns_state::{self as ds, Situation};
+use crate::dns_views::{self as dv, Branch, RecordLine};
 use crate::errors;
-use crate::i18n::{fill, tr};
+use crate::i18n::tr;
 use crate::writes::{self, Options};
 
 /// Names added per turn of the loop while they fall in the first 200 rows, that the view
@@ -414,18 +412,15 @@ impl std::fmt::Debug for Loading {
 
 mod imp {
     use std::cell::{Cell, OnceCell, RefCell};
-    use std::collections::{HashMap, HashSet};
-    use std::rc::Rc;
+    use std::collections::HashMap;
     use std::sync::Arc;
-    use std::time::SystemTime;
 
     use adw::subclass::prelude::*;
     use annuaire_core::cache::Source;
-    use annuaire_core::dns::{Node, Zone};
     use gtk::glib;
 
     use super::{Loading, Progress, Then};
-    use crate::dns_views::{Branch, Written};
+    use crate::dns_state::DnsState;
     use crate::scope::TemplateScope;
 
     #[derive(Default, gtk::CompositeTemplate)]
@@ -470,23 +465,14 @@ mod imp {
         #[template_child]
         pub write_state: TemplateChild<gtk::Label>,
         pub source: OnceCell<Arc<dyn Source>>,
-        pub zones: RefCell<Vec<Zone>>,
-        pub tombstones: Cell<bool>,
-        /// By DN of zone: nodes read, date of the reading, readings going on and what waits
-        /// for them.
-        pub nodes: RefCell<HashMap<String, Vec<Node>>>,
-        pub read_at: RefCell<HashMap<String, SystemTime>>,
-        pub branches: RefCell<HashMap<String, Rc<Branch>>>,
+        /// The zones, what was read of each, the trees built from it and what a write put on
+        /// the DC (`dns_state::DnsState`).
+        pub model: RefCell<DnsState>,
+        /// By DN of zone: readings going on and what waits for them.
         pub loadings: RefCell<HashMap<String, Loading>>,
         pub waiting: RefCell<HashMap<String, Vec<Then>>>,
         pub progress: RefCell<HashMap<String, Vec<Progress>>>,
         pub generation: Cell<u64>,
-        /// Nodes read again on the DC of the writes after a write (ADR 0009), by key of DN.
-        pub written: RefCell<HashMap<String, Written>>,
-        /// Name to choose again when the tree of its zone is built again: (DN of the zone,
-        /// relative name).
-        pub to_choose: RefCell<Option<(String, String)>>,
-        pub written_values: RefCell<HashSet<Vec<u8>>>,
         pub actions: RefCell<HashMap<&'static str, gtk::gio::SimpleAction>>,
         pub health: RefCell<Option<crate::dns_health::HealthWindow>>,
     }
@@ -661,9 +647,7 @@ impl DnsWindow {
     fn read_zones(&self) {
         let imp = self.imp();
         self.stop();
-        imp.nodes.borrow_mut().clear();
-        imp.read_at.borrow_mut().clear();
-        imp.branches.borrow_mut().clear();
+        imp.model.borrow_mut().forget();
         imp.generation.set(imp.generation.get() + 1);
         let generation = imp.generation.get();
         imp.zones_stack.set_visible_child_name("chargement");
@@ -690,7 +674,7 @@ impl DnsWindow {
                 window.zones_failed(&tr("No DNS zone in the directory"), "");
                 return;
             }
-            *imp.zones.borrow_mut() = zones;
+            imp.model.borrow_mut().set_zones(zones);
             window.build_tree();
             imp.tree.grab_focus();
         });
@@ -706,12 +690,14 @@ impl DnsWindow {
     fn build_tree(&self) {
         let imp = self.imp();
         let roots = gio::ListStore::new::<DnsNode>();
-        let objects: Vec<DnsNode> = imp
-            .zones
-            .borrow()
-            .iter()
-            .map(|z| DnsNode::new(z, imp.branches.borrow().get(&z.dn).cloned()))
-            .collect();
+        let objects: Vec<DnsNode> = {
+            let model = imp.model.borrow();
+            model
+                .zones()
+                .iter()
+                .map(|z| DnsNode::new(z, model.built(z)))
+                .collect()
+        };
         roots.extend_from_slice(&objects);
         let weak = self.downgrade();
         let model = gtk::TreeListModel::new(roots, false, false, move |item| {
@@ -762,9 +748,8 @@ impl DnsWindow {
                     return;
                 };
                 partial.set(true);
-                let corrected = window.corrected(&zone, received);
-                let first = dv::tree(&zone.name, &corrected, window.imp().tombstones.get());
-                list.fill(first.children);
+                let first = window.imp().model.borrow().first_names(&zone, received);
+                list.fill(first);
             })
         };
         let then: Then = Box::new(move |error| {
@@ -801,19 +786,7 @@ impl DnsWindow {
     }
 
     fn branch(&self, zone: &Zone) -> Rc<Branch> {
-        let imp = self.imp();
-        if let Some(branch) = imp.branches.borrow().get(&zone.dn) {
-            return branch.clone();
-        }
-        let branch = Rc::new(dv::tree(
-            &zone.name,
-            imp.nodes.borrow().get(&zone.dn).into_iter().flatten(),
-            imp.tombstones.get(),
-        ));
-        imp.branches
-            .borrow_mut()
-            .insert(zone.dn.clone(), branch.clone());
-        branch
+        self.imp().model.borrow_mut().branch(zone)
     }
 
     /// Reads the nodes of the zone once; `then` is called at the end, with the error if
@@ -821,7 +794,7 @@ impl DnsWindow {
     /// (`_charger_zone`).
     fn load_zone(&self, zone: &Zone, then: Then, progress: Option<Progress>) {
         let imp = self.imp();
-        if imp.nodes.borrow().contains_key(&zone.dn) {
+        if imp.model.borrow().loaded(zone) {
             then(None);
             return;
         }
@@ -929,9 +902,7 @@ impl DnsWindow {
             (problem.message, problem.detail)
         });
         if error.is_none() {
-            let corrected = self.corrected(zone, &received);
-            imp.nodes.borrow_mut().insert(zone.dn.clone(), corrected);
-            imp.read_at.borrow_mut().insert(zone.dn.clone(), started);
+            imp.model.borrow_mut().zone_read(zone, &received, started);
         }
         let waiting = imp
             .waiting
@@ -955,9 +926,9 @@ impl DnsWindow {
 
     fn set_tombstones(&self, shown: bool) {
         let imp = self.imp();
-        imp.tombstones.set(shown);
-        imp.branches.borrow_mut().clear();
-        if !imp.zones.borrow().is_empty() {
+        imp.model.borrow_mut().set_tombstones(shown);
+        let any = !imp.model.borrow().zones().is_empty();
+        if any {
             self.build_tree();
         }
     }
@@ -1009,71 +980,35 @@ impl DnsWindow {
         self.load_zone(&zone, then, None);
     }
 
-    /// Nodes read by the source, corrected by those read again after a write in the zone
-    /// (`_corriges`).
-    fn corrected(&self, zone: &Zone, nodes: &[Node]) -> Vec<Node> {
-        let zone_key = key(&zone.dn);
-        let written: Vec<Written> = self
-            .imp()
-            .written
-            .borrow()
-            .values()
-            .filter(|w| parent_dn(&w.dn).is_ok_and(|p| key(&p) == zone_key))
-            .cloned()
-            .collect();
-        if written.is_empty() {
-            nodes.to_vec()
-        } else {
-            dv::correct(nodes, &written, SystemTime::now())
-        }
-    }
-
     /// Records of this name, and of it alone (`_montrer`).
     fn show(&self, zone: &Zone, branch: &Branch) {
         let imp = self.imp();
-        imp.name_title.set_title(&branch.fqdn());
-        imp.name_title.set_subtitle(&if branch.is_root() {
-            tr("root of the zone (@)")
-        } else {
-            fill(&tr("zone {zone}"), &[("zone", &zone.name)])
-        });
-        imp.names_page.set_title(branch.name());
-        imp.summary.set_label(&dv::branch_summary(branch));
-        imp.settings.set_visible(branch.is_root());
-        if branch.is_root() {
-            imp.settings
-                .set_label(&dv::settings_summary(&zone.settings));
-            let tooltip: Vec<String> = dv::settings_lines(&zone.settings)
-                .iter()
-                .map(|(n, v)| dv::setting_line(n, v))
-                .collect();
-            imp.settings.set_tooltip_text(Some(&tooltip.join("\n")));
+        let view = imp.model.borrow().name_view(zone, branch);
+        imp.name_title.set_title(&view.title);
+        imp.name_title.set_subtitle(&view.subtitle);
+        imp.names_page.set_title(&view.page_title);
+        imp.summary.set_label(&view.summary);
+        imp.settings.set_visible(view.settings.is_some());
+        if let Some((summary, tooltip)) = &view.settings {
+            imp.settings.set_label(summary);
+            imp.settings.set_tooltip_text(Some(tooltip));
         }
-        let lines: Vec<DnsLine> = dv::record_lines(branch)
-            .into_iter()
-            .map(DnsLine::new)
-            .collect();
+        let lines: Vec<DnsLine> = view.lines.into_iter().map(DnsLine::new).collect();
         imp.store.remove_all();
         imp.store.extend_from_slice(&lines);
         imp.records_selection
             .set_selected(gtk::INVALID_LIST_POSITION);
         self.update_actions();
-        if lines.is_empty() {
-            let (title, description) = dv::empty_text(branch);
-            imp.empty_page.set_title(&title);
-            imp.empty_page.set_description(Some(&description));
-            imp.empty_page.set_icon_name(Some(if branch.unreadable() {
-                dv::UNREADABLE_ICON
-            } else {
-                dv::NAME_ICON
-            }));
-            imp.names_stack.set_visible_child_name("vide");
-        } else {
-            imp.names_stack.set_visible_child_name("table");
+        match &view.empty {
+            Some((title, description, icon)) => {
+                imp.empty_page.set_title(title);
+                imp.empty_page.set_description(Some(description));
+                imp.empty_page.set_icon_name(Some(icon));
+                imp.names_stack.set_visible_child_name("vide");
+            }
+            None => imp.names_stack.set_visible_child_name("table"),
         }
-        let read = imp.read_at.borrow().get(&zone.dn).copied();
-        imp.freshness
-            .set_label(&read.map(dv::read_text).unwrap_or_default());
+        imp.freshness.set_label(&view.freshness);
     }
 
     // --- Writes (J3.4) ---------------------------------------------------------------
@@ -1109,46 +1044,30 @@ impl DnsWindow {
     /// `_mettre_a_jour_actions`.
     fn update_actions(&self) {
         let imp = self.imp();
-        let possible = self.writing_possible();
+        let context = self.context();
         let line = self.line();
         let unreadable = self
             .choice()
             .and_then(|c| c.branch())
             .is_some_and(|b| b.unreadable());
-        let modifiable = possible && line.as_ref().is_some_and(|l| l.modifiable);
+        let offered = ds::actions(Situation {
+            context: context.is_some(),
+            read_only: context.is_some_and(|c| c.profile.read_only),
+            name_chosen: self.name_chosen().is_some(),
+            unreadable,
+            line: line.as_ref(),
+        });
         for (name, enabled) in [
-            (
-                "ajouter",
-                possible && self.name_chosen().is_some() && !unreadable,
-            ),
-            ("modifier", modifiable),
-            ("supprimer", modifiable),
-            ("annuler", possible),
+            ("ajouter", offered.add),
+            ("modifier", offered.modify),
+            ("supprimer", offered.delete),
+            ("annuler", offered.undo),
         ] {
             if let Some(action) = self.action(name) {
                 action.set_enabled(enabled);
             }
         }
-        let text = if !possible {
-            Some(if self.context().is_some() {
-                tr("Read-only profile: no change possible.")
-            } else {
-                tr("No domain open to write to.")
-            })
-        } else if unreadable {
-            Some(tr(
-                "Name unreadable with this account: its records cannot be modified.",
-            ))
-        } else {
-            line.filter(|l| !l.modifiable).map(|l| {
-                fill(
-                    &tr(
-                        "This record cannot be modified by the tool (type {type}, rank or data not supported).",
-                    ),
-                    &[("type", &l.rtype)],
-                )
-            })
-        };
+        let text = offered.notice;
         imp.write_state.set_visible(text.is_some());
         if let Some(text) = text {
             imp.write_state.set_label(&text);
@@ -1164,7 +1083,7 @@ impl DnsWindow {
     }
 
     fn zones(&self) -> Vec<Zone> {
-        self.imp().zones.borrow().clone()
+        self.imp().model.borrow().zones().to_vec()
     }
 
     fn add_record(&self) {
@@ -1197,18 +1116,11 @@ impl DnsWindow {
         if !line.modifiable {
             return;
         }
-        let requests = vec![Request::Delete {
-            zone,
-            name,
-            value: line.value,
-        }];
+        let requests = ds::deletion(zone, name, &line);
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
             let (connection, asked) = (context.connection.clone(), requests.clone());
-            let built = gio::spawn_blocking(move || {
-                dns_write::build(&connection, asked, Arc::new(AppCatalog))
-            })
-            .await;
+            let built = gio::spawn_blocking(move || df::build(&connection, asked)).await;
             let Some(window) = weak.upgrade() else { return };
             match built {
                 Ok(Ok(changeset)) => {
@@ -1216,13 +1128,13 @@ impl DnsWindow {
                         &window,
                         changeset,
                         Options {
-                            retry: Some(dns_write::rebuild(requests, Arc::new(AppCatalog))),
+                            retry: Some(df::retry(requests)),
                             ..Options::default()
                         },
                     );
                 }
                 Ok(Err(error)) => {
-                    let (message, detail) = prepare_message(&error, &context.profile.domain);
+                    let (message, detail) = df::prepare_message(&error, &context.profile.domain);
                     writes::show_error(&window, &tr("Cannot delete"), &message, &detail);
                 }
                 Err(_) => {}
@@ -1237,23 +1149,10 @@ impl DnsWindow {
         let Some(context) = self.context() else {
             return;
         };
-        let dns: Vec<String> = annuaire_core::reread::touched(report)
-            .dns
-            .into_iter()
-            .filter(|d| core_dns::is_node(d))
-            .collect();
-        let Some(first) = dns.first().cloned() else {
+        let dns = imp.model.borrow_mut().after_write(report);
+        if dns.is_empty() {
             return;
-        };
-        let target = dns
-            .iter()
-            .find(|d| !d.to_uppercase().starts_with("DC=@,"))
-            .cloned()
-            .unwrap_or(first);
-        if let (Ok(zone), Some((name, _))) = (parent_dn(&target), core_dns::node_parts(&target)) {
-            *imp.to_choose.borrow_mut() = Some((zone, name));
         }
-        *imp.written_values.borrow_mut() = values_added(report);
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
             let connection = context.connection.clone();
@@ -1276,38 +1175,7 @@ impl DnsWindow {
     }
 
     fn reread(&self, read: Vec<(String, Option<Node>)>) {
-        let imp = self.imp();
-        let now = SystemTime::now();
-        let written: Vec<Written> = read
-            .into_iter()
-            .map(|(dn, node)| Written {
-                dn,
-                node,
-                read_at: now,
-            })
-            .collect();
-        for w in &written {
-            imp.written.borrow_mut().insert(key(&w.dn), w.clone());
-        }
-        for zone in self.zones() {
-            let zone_key = key(&zone.dn);
-            let in_zone: Vec<Written> = written
-                .iter()
-                .filter(|w| parent_dn(&w.dn).is_ok_and(|p| key(&p) == zone_key))
-                .cloned()
-                .collect();
-            let replaced = imp
-                .nodes
-                .borrow()
-                .get(&zone.dn)
-                .filter(|_| !in_zone.is_empty())
-                .map(|nodes| dv::replace(nodes, &in_zone));
-            if let Some(nodes) = replaced {
-                imp.nodes.borrow_mut().insert(zone.dn.clone(), nodes);
-                imp.branches.borrow_mut().remove(&zone.dn);
-                self.branch(&zone); // the tree builds again, expanded up to the name written
-            }
-        }
+        self.imp().model.borrow_mut().reread(read);
         self.build_tree();
         self.choose_after_write();
     }
@@ -1316,7 +1184,7 @@ impl DnsWindow {
     /// (`_choisir_apres_ecriture`).
     fn choose_after_write(&self) {
         let imp = self.imp();
-        let Some((zone_dn, relative)) = imp.to_choose.take() else {
+        let Some((zone_key, path)) = imp.model.borrow_mut().take_choice() else {
             return;
         };
         let Some(model) = imp
@@ -1325,16 +1193,6 @@ impl DnsWindow {
             .and_downcast::<gtk::TreeListModel>()
         else {
             return;
-        };
-        let path: Vec<String> = if relative == ROOT {
-            Vec::new()
-        } else {
-            relative
-                .to_lowercase()
-                .split('.')
-                .rev()
-                .map(str::to_owned)
-                .collect()
         };
         let (mut position, mut depth) = (None::<u32>, 0usize);
         let mut i = 0;
@@ -1345,7 +1203,7 @@ impl DnsWindow {
             };
             let row_depth = usize::try_from(row.depth()).unwrap_or(0);
             if row_depth == 0 && position.is_none() {
-                if key(&object.zone().dn) == key(&zone_dn) {
+                if ds::key(&object.zone().dn) == zone_key {
                     position = Some(i);
                     if !path.is_empty() {
                         row.set_expanded(true);
@@ -1374,13 +1232,15 @@ impl DnsWindow {
         }
         // The line written is chosen: F2 and Delete apply to it at once. Without it (name
         // gone into tombstone, so hidden), the focus goes to the tree, on the zone.
-        let values = imp.written_values.borrow().clone();
-        let rank = (0..imp.store.n_items()).find(|&i| {
-            imp.store
-                .item(i)
-                .and_downcast::<DnsLine>()
-                .is_some_and(|l| values.contains(&l.view().value))
-        });
+        let shown: Vec<RecordLine> = (0..imp.store.n_items())
+            .filter_map(|i| imp.store.item(i).and_downcast::<DnsLine>())
+            .map(|l| l.view().clone())
+            .collect();
+        let rank = imp
+            .model
+            .borrow()
+            .written_line(&shown)
+            .and_then(|i| u32::try_from(i).ok());
         let weak = self.downgrade();
         let place = move || {
             let Some(window) = weak.upgrade() else { return };
@@ -1447,15 +1307,9 @@ impl DnsWindow {
     /// The tree's selection and expansions for the trials: selects the node at this path
     /// (`zone` or `zone/name`), and returns whether it was found.
     pub fn trial_select(&self, zone: &str, relative: &str) -> bool {
-        let found = self
-            .imp()
-            .zones
-            .borrow()
-            .iter()
-            .find(|z| z.name.eq_ignore_ascii_case(zone))
-            .cloned();
+        let found = self.imp().model.borrow().zone_named(zone).cloned();
         let Some(found) = found else { return false };
-        *self.imp().to_choose.borrow_mut() = Some((found.dn.clone(), relative.to_owned()));
+        self.imp().model.borrow_mut().choose(&found.dn, relative);
         self.choose_after_write();
         true
     }
@@ -1510,106 +1364,5 @@ impl DnsWindow {
 
     pub fn trial_health(&self) -> Option<crate::dns_health::HealthWindow> {
         self.imp().health.borrow().clone()
-    }
-}
-
-/// Values of `dnsRecord` the application put (to choose the line written), SOA aside: its
-/// increment is not what the user wrote (`_valeurs_ajoutees`).
-fn values_added(report: &Report) -> HashSet<Vec<u8>> {
-    let mut values = HashSet::new();
-    for a in &report.applied {
-        match &a.operation {
-            Operation::Add { attributes, .. } => values.extend(
-                attributes
-                    .iter()
-                    .filter(|(k, _)| k.eq_ignore_ascii_case("dnsRecord"))
-                    .flat_map(|(_, vs)| vs.iter().cloned()),
-            ),
-            Operation::Modify { changes, .. } => values.extend(
-                changes
-                    .iter()
-                    .filter(|c| c.attribute.eq_ignore_ascii_case("dnsRecord"))
-                    .flat_map(|c| c.added.iter().cloned()),
-            ),
-            _ => {}
-        }
-    }
-    values.retain(|v| core_dns::value_type(v) != i32::from(dns_record::SOA));
-    values
-}
-
-fn key(dn_text: &str) -> String {
-    dn_key(dn_text).unwrap_or_else(|_| dn_text.to_lowercase())
-}
-
-/// Message and detail of a request that could not be prepared.
-pub fn prepare_message(error: &PrepareError, domain: &str) -> (String, String) {
-    match error {
-        PrepareError::Dns(e) => (dv::dns_error(e), dv::dns_error_detail(e)),
-        PrepareError::Failure(failure) => {
-            let problem = errors::failure_problem(failure, domain);
-            (problem.message, problem.detail)
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn values_added_leave_the_soa_out() {
-        use annuaire_codecs::dns_record::{Record, RecordData};
-        use annuaire_core::changes::{Applied, Change, Changeset, Issue};
-        let a = Record::new(
-            dns_record::A,
-            RecordData::Address("192.0.2.1".parse().unwrap()),
-        )
-        .encode()
-        .unwrap();
-        let soa = Record::new(
-            dns_record::SOA,
-            RecordData::Soa {
-                serial: 2,
-                refresh: 1,
-                retry: 1,
-                expire: 1,
-                minimum: 1,
-                primary_server: "a".into(),
-                responsible: "b".into(),
-            },
-        )
-        .encode()
-        .unwrap();
-        let op = Operation::Modify {
-            dn: "DC=@,DC=z,CN=MicrosoftDNS,DC=x".into(),
-            changes: vec![Change::new("dnsRecord", vec![], vec![soa, a.clone()]).unwrap()],
-            read: None,
-        };
-        let report = Report {
-            id: String::new(),
-            timestamp: String::new(),
-            domain: String::new(),
-            dc: String::new(),
-            user: String::new(),
-            changeset: Changeset::default(),
-            applied: vec![Applied {
-                operation: op,
-                after: None,
-                before: None,
-            }],
-            issue: Issue::Applied,
-            error: None,
-            rollback: None,
-            origins: Vec::new(),
-            rollback_applied: Vec::new(),
-            rollback_error: None,
-            doubtful: None,
-            doubtful_rollback: None,
-            resumes: None,
-            resumed_by: None,
-            series: None,
-        };
-        assert_eq!(values_added(&report), HashSet::from([a]));
     }
 }

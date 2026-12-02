@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 René Onier
+
+[package]
+name = "annuaire-views"
+description = "Presentation of Calinda without a toolkit: texts, trees, forms and input checks of the screens, shared by the interfaces"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "annuaire_views"
+
+[dependencies]
+annuaire-codecs = { path = "../annuaire-codecs" }
+annuaire-core = { path = "../annuaire-core", features = ["local-copy", "gpo-backup", "gpo-content"] }
+# Local time from the time zone database of the system, without GLib (`localtime`).
+jiff = { version = "0.2", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+# Decomposition of the texts compared without accents (`unicode`); already in the tree of the core.
+unicode-normalization = "0.1"
+
+[dev-dependencies]
+# Reads the shared test vectors (tests/vecteurs/*.json); never part of a build.
+serde_json = "1"
+
+[lints]
+workspace = true

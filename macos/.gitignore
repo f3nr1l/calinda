@@ -1,0 +1,5 @@
+# Produced by build.sh
+/build/
+/app/.build/
+/app/Frameworks/
+/app/Sources/CalindaBridge/Generated/

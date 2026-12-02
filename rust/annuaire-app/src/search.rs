@@ -7,201 +7,29 @@
 //! (`Window::show`), with the location column. The searches the user saves go to the
 //! GSettings key `recherches`: text, kind and state of a search of the bar, or a ready query
 //! with its parameters; the number of days of the inactive accounts is kept
-//! (`jours-inactivite`).
+//! (`jours-inactivite`). What a search shows, how it is read and what the bar remembers are in
+//! `annuaire_views::search_model`; this module has the widgets, the settings and the link
+//! with the table of the window.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use annuaire_codecs::time;
-use annuaire_core::cache::{Pages, Source};
-use annuaire_core::connection::Failure;
-use annuaire_core::model::Object;
-use annuaire_core::queries::{self, Execution, Kind, Query, State};
-use annuaire_core::search::SearchError;
-use annuaire_core::source::{CAPACITY, Item, Notifier, ObjectFlux, SurveyError};
+use annuaire_core::queries::{Kind, Query, State};
+use annuaire_views::search_model::{self as sm, INACTIVE_DAYS, QueryStep, Relaunch, Saved, Shown};
 use gtk::{gio, glib};
 
 use crate::errors;
-use crate::i18n::{fill, tr, tr_n};
-use crate::views::normalize;
 use crate::window::{Content, Window};
 
 const KEY: &str = "recherches";
 const DAYS_KEY: &str = "jours-inactivite";
-/// Proposed for "inactive for N days" (six months), then the last number chosen.
-pub const INACTIVE_DAYS: i64 = 180;
-const MAX_DAYS: i64 = 3650;
-const NTTIME_PER_DAY: i64 = 86_400 * 10_000_000;
-
-fn kind_label(kind: Kind) -> String {
-    match kind {
-        Kind::All => tr("All types"),
-        Kind::User => tr("Users"),
-        Kind::Computer => tr("Computers"),
-        Kind::Group => tr("Groups"),
-        Kind::Contact => tr("Contacts"),
-        Kind::Ou => tr("Organizational units"),
-    }
-}
-
-fn state_label(state: State) -> String {
-    match state {
-        State::All => tr("All states"),
-        State::Enabled => tr("Enabled accounts"),
-        State::Disabled => tr("Disabled accounts"),
-    }
-}
-
-fn with_details(title: String, kind: Kind, state: State) -> String {
-    let mut parts = Vec::new();
-    if kind != Kind::All {
-        parts.push(kind_label(kind).to_lowercase());
-    }
-    if state != State::All {
-        parts.push(state_label(state).to_lowercase());
-    }
-    if parts.is_empty() {
-        title
-    } else {
-        format!("{title} ({})", parts.join(", "))
-    }
-}
-
-fn joined(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// Title of the table for a search: « Search “dupont” (users) » (`titre_recherche`).
-pub fn search_title(input: &str, kind: Kind, state: State) -> String {
-    let text = joined(input);
-    let title = if text.is_empty() {
-        tr("All objects in the domain")
-    } else {
-        fill(&tr("Search “{texte}”"), &[("texte", &text)])
-    };
-    with_details(title, kind, state)
-}
-
-/// Title of a ready query (`titre_requete`).
-pub fn query_title(query: Query, kind: Kind, state: State, days: i64) -> String {
-    let title = match query {
-        Query::Inactive => fill(
-            &tr_n(
-                "Inactive for {n} day",
-                "Inactive for {n} days",
-                days.unsigned_abs(),
-            ),
-            &[("n", &days.to_string())],
-        ),
-        Query::Disabled => tr("Disabled accounts"),
-        Query::Locked => tr("Locked-out accounts"),
-        Query::PasswordNeverExpires => tr("Password that never expires"),
-        Query::Administrators => tr("Administrators (recursive)"),
-        Query::NeverLoggedOn => tr("Accounts that never logged on"),
-        Query::Conflicts => tr("Conflicting objects (CNF)"),
-    };
-    with_details(title, kind, state)
-}
-
-/// Now, as NTTIME.
-fn now_nttime() -> i64 {
-    let seconds = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0));
-    time::unix_to_nttime(seconds).unwrap_or(0)
-}
-
-/// A search kept by the user under a name (`RechercheEnregistree`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Saved {
-    pub name: String,
-    pub text: String,
-    pub kind: Kind,
-    pub state: State,
-    pub query: Option<Query>,
-    pub days: i64,
-}
-
-impl Saved {
-    fn to_fields(&self) -> BTreeMap<&'static str, String> {
-        let mut fields = BTreeMap::new();
-        fields.insert("nom", self.name.clone());
-        fields.insert("texte", self.text.clone());
-        fields.insert("type", self.kind.name().into());
-        fields.insert("etat", self.state.name().into());
-        if let Some(query) = self.query {
-            fields.insert("requete", query.name().into());
-            if query == Query::Inactive {
-                fields.insert("jours", self.days.to_string());
-            }
-        }
-        fields
-    }
-
-    /// Inverse of `to_fields`; None if the name is missing or a value unknown.
-    fn from_fields(fields: &BTreeMap<String, String>) -> Option<Self> {
-        let get = |k: &str| fields.get(k).map(String::as_str);
-        let name = get("nom")?.trim().to_owned();
-        if name.is_empty() {
-            return None;
-        }
-        let days = match get("jours") {
-            Some(d) => d.parse().ok()?,
-            None => INACTIVE_DAYS,
-        };
-        if !(0..=MAX_DAYS).contains(&days) {
-            return None;
-        }
-        let query = match get("requete").filter(|q| !q.is_empty()) {
-            Some(q) => Some(Query::from_name(q)?),
-            None => None,
-        };
-        Some(Self {
-            name,
-            text: get("texte").unwrap_or_default().to_owned(),
-            kind: Kind::from_name(get("type").unwrap_or("tous"))?,
-            state: State::from_name(get("etat").unwrap_or("tous"))?,
-            query,
-            days,
-        })
-    }
-
-    /// Name proposed when saving: the input, or the title of the query.
-    fn proposed_name(&self) -> String {
-        match self.query {
-            None => joined(&self.text),
-            Some(query) => query_title(query, self.kind, self.state, self.days),
-        }
-    }
-}
-
-/// List where `new` replaces the search of the same name, sorted by name.
-fn with_saved(list: Vec<Saved>, new: Saved) -> Vec<Saved> {
-    let mut list: Vec<Saved> = list.into_iter().filter(|s| s.name != new.name).collect();
-    list.push(new);
-    list.sort_by_cached_key(|s| (normalize(&s.name), s.name.clone()));
-    list
-}
-
-/// What starts the last search again, when the kind or state change.
-type Relaunch = Rc<dyn Fn(&Search)>;
-
-/// The search error of a failure to connect or to read (a survey that did not end).
-fn search_error(failure: Failure) -> SearchError {
-    match failure {
-        Failure::Connect(f) => SearchError::Connect(f),
-        Failure::Ldap { dc, error } => SearchError::Ldap { dc, error },
-    }
-}
 
 mod imp {
     use std::cell::{OnceCell, RefCell};
 
     use adw::subclass::prelude::*;
-    use annuaire_core::model::DomainPolicy;
     use gtk::{gio, glib};
 
     use crate::scope::TemplateScope;
@@ -229,18 +57,17 @@ mod imp {
         pub personal: OnceCell<gio::Menu>,
         /// The last content started from here: started again if the kind or state change.
         pub content: RefCell<Option<Content>>,
-        pub relaunch: RefCell<Option<super::Relaunch>>,
-        /// What the last content started from here looked for: what « Save » keeps.
-        pub last: RefCell<Option<super::Saved>>,
+        /// What the bar remembers: the last search (what « Save » keeps), what a change of
+        /// kind or state starts again, the policy of the domain.
+        pub bar: RefCell<annuaire_views::search_model::SearchBar>,
         pub to_save: RefCell<Option<super::Saved>>,
-        pub policy: RefCell<Option<DomainPolicy>>,
     }
 
     impl std::fmt::Debug for Search {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.debug_struct("Search")
                 .field("content", &self.content)
-                .field("last", &self.last)
+                .field("bar", &self.bar)
                 .finish_non_exhaustive()
         }
     }
@@ -300,8 +127,7 @@ glib::wrapper! {
 impl Search {
     fn setup(&self) {
         let imp = self.imp();
-        let kinds: Vec<String> = Kind::ALL.into_iter().map(kind_label).collect();
-        let states: Vec<String> = State::ALL.into_iter().map(state_label).collect();
+        let (kinds, states) = (sm::kind_labels(), sm::state_labels());
         fn refs(v: &[String]) -> Vec<&str> {
             v.iter().map(String::as_str).collect()
         }
@@ -312,7 +138,7 @@ impl Search {
         imp.days.set_value(180.0);
         let personal = gio::Menu::new();
         imp.queries_menu
-            .append_section(Some(&tr("My searches")), &personal);
+            .append_section(Some(&sm::saved_section_title()), &personal);
         let _ = imp.personal.set(personal);
 
         type Handler = fn(&Search, Option<String>);
@@ -354,21 +180,18 @@ impl Search {
     }
 
     fn kind(&self) -> Kind {
-        let index = usize::try_from(self.imp().type_combo.selected()).unwrap_or(0);
-        Kind::ALL.get(index).copied().unwrap_or(Kind::All)
+        sm::kind_at(usize::try_from(self.imp().type_combo.selected()).unwrap_or(0))
     }
 
     fn state(&self) -> State {
-        let index = usize::try_from(self.imp().state_dropdown.selected()).unwrap_or(0);
-        State::ALL.get(index).copied().unwrap_or(State::All)
+        sm::state_at(usize::try_from(self.imp().state_dropdown.selected()).unwrap_or(0))
     }
 
     /// At the closing of the domain: the policy read is no longer the right one.
     pub fn forget_domain(&self) {
         let imp = self.imp();
-        imp.policy.take();
+        imp.bar.borrow_mut().forget_domain();
         imp.content.take();
-        imp.relaunch.take();
     }
 
     /// Ctrl+F: the input takes the focus.
@@ -376,11 +199,31 @@ impl Search {
         self.imp().entry.grab_focus();
     }
 
-    fn show(&self, content: Content) {
+    /// The table of the window reads and shows the search (`Window::show`).
+    fn show(&self, shown: Shown) {
         let Some(window) = self.window() else { return };
         if window.source().is_none() {
             return;
         }
+        let finished: Option<crate::window::Finished> = shown.has_notices().then(|| {
+            let told = shown.clone();
+            let finished: crate::window::Finished = Rc::new(move |window: &Window| {
+                for notice in told.notices() {
+                    window.toast(&notice);
+                }
+            });
+            finished
+        });
+        let keep_activity = shown.keep_activity();
+        let Shown { title, reading } = shown;
+        let content = Content {
+            title,
+            search: true,
+            read: Rc::new(move |source, notifier| reading.open(source, notifier)),
+            finished,
+            container: None,
+            keep_activity,
+        };
         *self.imp().content.borrow_mut() = Some(content.clone());
         window.show(content);
         window.show_content();
@@ -402,36 +245,18 @@ impl Search {
 
     /// A search of the bar with these criteria (also used by the trials, `trial`).
     pub fn search(&self, text: &str, kind: Kind, state: State) {
-        let imp = self.imp();
-        let filter = queries::search_filter(text, kind, state);
-        // With the text of the input at that time.
-        *imp.relaunch.borrow_mut() = Some(Rc::new(Search::launch));
-        *imp.last.borrow_mut() = Some(Saved {
-            name: String::new(),
-            text: joined(text),
-            kind,
-            state,
-            query: None,
-            days: INACTIVE_DAYS,
-        });
-        self.show(Content {
-            title: search_title(text, kind, state),
-            search: true,
-            read: Rc::new(move |source, notifier| {
-                source.search_under(filter.clone(), None, notifier)
-            }),
-            finished: None,
-            container: None,
-            keep_activity: false,
-        });
+        let shown = self.imp().bar.borrow_mut().search(text, kind, state);
+        self.show(shown);
     }
 
     /// Kind or state changed: the last search started from here runs again, if it is still
     /// shown.
     fn filters_changed(&self) {
-        let relaunch = self.imp().relaunch.borrow().clone();
-        if let (Some(relaunch), true) = (relaunch, self.shown()) {
-            relaunch(self);
+        let relaunch = self.imp().bar.borrow().relaunch();
+        match (relaunch, self.shown()) {
+            (Some(Relaunch::Bar), true) => self.launch(),
+            (Some(Relaunch::Query(query, days)), true) => self.run_query(query, days),
+            _ => {}
         }
     }
 
@@ -463,175 +288,45 @@ impl Search {
     }
 
     pub fn run_query(&self, query: Query, days: i64) {
-        let imp = self.imp();
         let (kind, state) = (self.kind(), self.state());
-        // IN_CHAIN queries sent to the DC are not started again by a change of kind or state:
-        // one page, which Samba takes up to 30 s to give, keeps the connection busy even when
-        // abandoned. A survey of activity stops at the next page.
-        let slow = query.slow(false);
-        *imp.relaunch.borrow_mut() = if slow {
-            None
-        } else {
-            Some(Rc::new(move |s: &Search| s.run_query(query, days)))
-        };
-        *imp.last.borrow_mut() = Some(Saved {
-            name: String::new(),
-            text: String::new(),
-            kind,
-            state,
-            query: Some(query),
-            days,
-        });
-        let title = query_title(query, kind, state, days);
-        match query.execution() {
-            Execution::Activity => self.run_survey(query, title, kind, state, days),
-            Execution::Policy => self.run_with_policy(query, title, kind, state),
-            Execution::Filter => {
-                let Some(filter) = query.filter(kind, state, None) else {
+        let step = self.imp().bar.borrow_mut().query(query, days, kind, state);
+        match step {
+            QueryStep::Nothing => {}
+            QueryStep::Show { shown, notice } => {
+                if let (Some(notice), Some(window)) = (notice, self.window()) {
+                    window.toast(&notice);
+                }
+                self.show(shown);
+            }
+            // Locked out: the policy of the domain first (read once per domain).
+            QueryStep::ReadPolicy(pending) => {
+                let Some(window) = self.window() else { return };
+                let Some(source) = window.source() else {
                     return;
                 };
-                if let (true, Some(window)) = (slow, self.window()) {
-                    window.toast(&tr(
-                        "Recursive membership computed by the DC: up to 30 s with Samba.",
-                    ));
-                }
-                self.show(Content {
-                    title,
-                    search: true,
-                    read: Rc::new(move |source, notifier| {
-                        source.search_under(filter.clone(), None, notifier)
-                    }),
-                    finished: None,
-                    container: None,
-                    keep_activity: false,
+                let domain = source.profile().domain.clone();
+                let weak = self.downgrade();
+                glib::spawn_future_local(async move {
+                    let read = gio::spawn_blocking(move || source.policy()).await;
+                    let Some(search) = weak.upgrade() else { return };
+                    match read {
+                        Ok(Ok(policy)) => {
+                            let shown = search.imp().bar.borrow_mut().policy_read(policy, &pending);
+                            search.show(shown);
+                        }
+                        Ok(Err(failure)) => {
+                            if let Some(window) = search.window() {
+                                window.report(
+                                    &errors::failure_problem(&failure, &domain),
+                                    &sm::unreadable_policy_title(),
+                                );
+                            }
+                        }
+                        Err(_) => {}
+                    }
                 });
             }
         }
-    }
-
-    /// Inactive or never logged on: a survey on every DC (in a thread), then a selection;
-    /// the rows show the activity on every DC (`ligne_avec_activite`).
-    fn run_survey(&self, query: Query, title: String, kind: Kind, state: State, days: i64) {
-        let Some(filter) = query.filter(kind, state, None) else {
-            return;
-        };
-        let failures: Arc<Mutex<Vec<String>>> = Arc::default();
-        let found = failures.clone();
-        let read = move |source: &Arc<dyn Source>, notifier: Notifier| {
-            let flux = ObjectFlux::new(CAPACITY, Some(notifier));
-            let (source, filter, out) = (source.clone(), filter.clone(), flux.clone());
-            let failures = found.clone();
-            std::thread::spawn(move || {
-                // Threshold computed at each reading (refresh included).
-                let now = now_nttime();
-                let watched = out.clone();
-                let cancelled = move || watched.cancelled();
-                match source.survey(&filter, &cancelled) {
-                    Ok(survey) => {
-                        failures
-                            .lock()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .extend(survey.failures.iter().map(|f| f.dc.clone()));
-                        let accounts = survey.accounts();
-                        let chosen = if query == Query::Inactive {
-                            queries::select_inactive(accounts, now - days * NTTIME_PER_DAY)
-                        } else {
-                            queries::select_never(accounts)
-                        };
-                        let items: Vec<Item> = chosen
-                            .into_iter()
-                            .map(|(mut object, activity)| {
-                                // The column « last logon » shows the activity on every DC,
-                                // not the replicated `lastLogonTimestamp` alone.
-                                if let Object::User { account, .. }
-                                | Object::Computer { account, .. } = &mut object
-                                {
-                                    account.last_logon_timestamp =
-                                        (activity.nttime != 0).then_some(activity.nttime);
-                                }
-                                Item::Object(Box::new(object))
-                            })
-                            .collect();
-                        out.put(items, None);
-                    }
-                    Err(SurveyError::Cancelled) => out.finish(None),
-                    Err(SurveyError::Search(error)) => out.finish(Some(error)),
-                    Err(SurveyError::Failure(failure)) => out.finish(Some(search_error(failure))),
-                }
-            });
-            // Always read on the DCs.
-            Pages {
-                flux,
-                copy_date: None,
-            }
-        };
-        self.show(Content {
-            title,
-            search: true,
-            read: Rc::new(read),
-            finished: Some(Rc::new(move |window: &Window| {
-                let dcs: Vec<String> = failures
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .drain(..)
-                    .collect();
-                for dc in dcs {
-                    window.toast(&fill(
-                        &tr("{dc} unreachable: activity dates may be too old."),
-                        &[("dc", &dc)],
-                    ));
-                }
-            })),
-            container: None,
-            keep_activity: true,
-        });
-    }
-
-    /// Locked out: the policy of the domain first (read once per domain).
-    fn run_with_policy(&self, query: Query, title: String, kind: Kind, state: State) {
-        let policy = *self.imp().policy.borrow();
-        let Some(policy) = policy else {
-            let Some(window) = self.window() else { return };
-            let Some(source) = window.source() else {
-                return;
-            };
-            let domain = source.profile().domain.clone();
-            let weak = self.downgrade();
-            glib::spawn_future_local(async move {
-                let read = gio::spawn_blocking(move || source.policy()).await;
-                let Some(search) = weak.upgrade() else { return };
-                match read {
-                    Ok(Ok(policy)) => {
-                        *search.imp().policy.borrow_mut() = Some(policy);
-                        search.run_with_policy(query, title, kind, state);
-                    }
-                    Ok(Err(failure)) => {
-                        if let Some(window) = search.window() {
-                            window.report(
-                                &errors::failure_problem(&failure, &domain),
-                                &tr("Unreadable domain policy"),
-                            );
-                        }
-                    }
-                    Err(_) => {}
-                }
-            });
-            return;
-        };
-        self.show(Content {
-            title,
-            search: true,
-            read: Rc::new(move |source, notifier| {
-                // End of lockout judged at the instant of each reading (refresh included).
-                let filter = query
-                    .filter(kind, state, Some((&policy, now_nttime())))
-                    .unwrap_or_default();
-                source.search_under(filter, None, notifier)
-            }),
-            finished: None,
-            container: None,
-            keep_activity: false,
-        });
     }
 
     // --- Searches of the user ------------------------------------------------------
@@ -693,7 +388,7 @@ impl Search {
             forget.append_item(&item);
         }
         if !list.is_empty() {
-            personal.append_submenu(Some(&tr("Forget a search")), &forget);
+            personal.append_submenu(Some(&sm::forget_title()), &forget);
         }
     }
 
@@ -701,18 +396,10 @@ impl Search {
     /// parameters), otherwise the search the bar describes.
     fn ask_name(&self) {
         let imp = self.imp();
-        let last = imp.last.borrow().clone();
-        let saved = match last {
-            Some(last) if self.shown() => last,
-            _ => Saved {
-                name: String::new(),
-                text: joined(&imp.entry.text()),
-                kind: self.kind(),
-                state: self.state(),
-                query: None,
-                days: INACTIVE_DAYS,
-            },
-        };
+        let saved =
+            imp.bar
+                .borrow()
+                .to_save(self.shown(), &imp.entry.text(), self.kind(), self.state());
         imp.search_name.set_text(&saved.proposed_name());
         *imp.to_save.borrow_mut() = Some(saved);
         imp.save_dialog.present(self.root().as_ref());
@@ -720,19 +407,17 @@ impl Search {
 
     fn save_answered(&self, response: Option<&str>) {
         let imp = self.imp();
-        let name = imp.search_name.text().trim().to_owned();
         let pending = imp.to_save.borrow().clone();
-        let (Some("enregistrer"), false, Some(pending)) = (response, name.is_empty(), pending)
-        else {
+        let (Some("enregistrer"), Some(pending)) = (response, pending) else {
             return;
         };
-        let new = Saved {
-            name: name.clone(),
-            ..pending
+        let Some(new) = sm::named(pending, &imp.search_name.text()) else {
+            return;
         };
-        self.write(&with_saved(self.saved(), new));
+        let name = new.name.clone();
+        self.write(&sm::with_saved(self.saved(), new));
         if let Some(window) = self.window() {
-            window.toast(&fill(&tr("Search “{nom}” saved."), &[("nom", &name)]));
+            window.toast(&sm::saved_notice(&name));
         }
     }
 
@@ -742,12 +427,12 @@ impl Search {
         };
         let imp = self.imp();
         // Changing the lists must not start the old search again.
-        imp.relaunch.take();
-        let index = |i: Option<usize>| u32::try_from(i.unwrap_or(0)).unwrap_or(0);
+        imp.bar.borrow_mut().stop_relaunch();
+        let index = |i: usize| u32::try_from(i).unwrap_or(0);
         imp.type_combo
-            .set_selected(index(Kind::ALL.iter().position(|&k| k == saved.kind)));
+            .set_selected(index(sm::kind_index(saved.kind)));
         imp.state_dropdown
-            .set_selected(index(State::ALL.iter().position(|&s| s == saved.state)));
+            .set_selected(index(sm::state_index(saved.state)));
         if let Some(query) = saved.query {
             self.run_query(query, saved.days);
             return;
@@ -757,67 +442,6 @@ impl Search {
     }
 
     fn forget(&self, name: &str) {
-        let list: Vec<Saved> = self
-            .saved()
-            .into_iter()
-            .filter(|s| s.name != name)
-            .collect();
-        self.write(&list);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn titles() {
-        assert_eq!(
-            search_title(" dupont  jean ", Kind::User, State::All),
-            "Search “dupont jean” (users)"
-        );
-        assert_eq!(
-            search_title("", Kind::All, State::All),
-            "All objects in the domain"
-        );
-        assert_eq!(
-            query_title(Query::Inactive, Kind::All, State::Disabled, 1),
-            "Inactive for 1 day (disabled accounts)"
-        );
-    }
-
-    #[test]
-    fn saved_round_trip() {
-        let saved = Saved {
-            name: "Inactifs".into(),
-            text: String::new(),
-            kind: Kind::User,
-            state: State::Enabled,
-            query: Some(Query::Inactive),
-            days: 90,
-        };
-        let fields: BTreeMap<String, String> = saved
-            .to_fields()
-            .into_iter()
-            .map(|(k, v)| (k.to_owned(), v))
-            .collect();
-        assert_eq!(fields.get("jours").map(String::as_str), Some("90"));
-        assert_eq!(Saved::from_fields(&fields), Some(saved.clone()));
-        let mut bad = fields.clone();
-        bad.insert("jours".into(), "9999".into());
-        assert_eq!(Saved::from_fields(&bad), None);
-        let other = Saved {
-            name: "b".into(),
-            ..saved.clone()
-        };
-        let first = Saved {
-            name: "A".into(),
-            ..saved
-        };
-        let list = with_saved(vec![other], first);
-        assert_eq!(
-            list.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
-            ["A", "b"]
-        );
+        self.write(&sm::without_saved(self.saved(), name));
     }
 }

@@ -11,22 +11,19 @@
 //! `Session::descriptors`). A window apart, transient for « Shares ».
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use annuaire_core::cache::Source;
-use annuaire_core::changes::{Report, unc};
-use annuaire_core::smb::{ErrorKind, SmbError};
+use annuaire_core::changes::Report;
 use annuaire_core::sysvol::{self, Protection, Session, SysvolError};
 use gtk::{gio, glib};
 
 use crate::errors;
-use crate::i18n::{fill, tr, tr_n};
+use crate::i18n::tr;
 use crate::scope::TemplateScope;
-
-const DELAY: Duration = Duration::from_secs(30);
+use crate::share_session::{self as ss, ShareSession};
 
 fn empty(list: &gtk::ListBox) {
     while let Some(child) = list.row_at_index(0) {
@@ -36,42 +33,22 @@ fn empty(list: &gtk::ListBox) {
 
 // --- The session of a share ---------------------------------------------------------------------
 
-/// The SMB session of a share, opened at the first need and kept for the window and its
-/// dialogs; dropped after an error of the session itself, opened again at the next reading.
-#[derive(Clone)]
-pub struct ShareFiles {
-    pub server: String,
-    pub share: String,
-    protection: Protection,
-    session: Arc<Mutex<Option<Session>>>,
-}
+/// The SMB session of a share (`share_session::ShareSession`), with what runs a work on it
+/// off the thread of the interface.
+#[derive(Debug, Clone)]
+pub struct ShareFiles(ShareSession);
 
-impl std::fmt::Debug for ShareFiles {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ShareFiles")
-            .field("server", &self.server)
-            .field("share", &self.share)
-            .finish_non_exhaustive()
+impl std::ops::Deref for ShareFiles {
+    type Target = ShareSession;
+
+    fn deref(&self) -> &ShareSession {
+        &self.0
     }
-}
-
-fn lost() -> SysvolError {
-    SysvolError::Session(SmbError::new(ErrorKind::Protocol, "session lost"))
 }
 
 impl ShareFiles {
     pub fn new(server: &str, share: &str, protection: Protection) -> Self {
-        Self {
-            server: server.to_owned(),
-            share: share.to_owned(),
-            protection,
-            session: Arc::new(Mutex::new(None)),
-        }
-    }
-
-    /// `\\server\share\path`.
-    pub fn unc(&self, path: &str) -> String {
-        unc(&self.server, &self.share, path)
+        Self(ShareSession::new(server, share, protection))
     }
 
     /// `work` on the session, in a thread of its own.
@@ -79,39 +56,10 @@ impl ShareFiles {
         &self,
         work: impl FnOnce(&mut Session) -> sysvol::Result<T> + Send + 'static,
     ) -> sysvol::Result<T> {
-        let (session, server, share, protection) = (
-            self.session.clone(),
-            self.server.clone(),
-            self.share.clone(),
-            self.protection,
-        );
-        gio::spawn_blocking(move || {
-            let mut guard = session.lock().map_err(|_| lost())?;
-            if guard.is_none() {
-                *guard = Some(Session::open_share(&server, &share, protection, DELAY)?);
-            }
-            let result = work(guard.as_mut().ok_or_else(lost)?);
-            if matches!(result, Err(SysvolError::Session(_)))
-                && let Some(s) = guard.take()
-            {
-                s.close();
-            }
-            result
-        })
-        .await
-        .unwrap_or_else(|_| Err(lost()))
-    }
-
-    /// Closes the session, in a thread (the server may be slow to answer).
-    pub fn close(&self) {
-        let session = self.session.clone();
-        std::thread::spawn(move || {
-            if let Ok(mut guard) = session.lock()
-                && let Some(s) = guard.take()
-            {
-                s.close();
-            }
-        });
+        let session = self.0.clone();
+        gio::spawn_blocking(move || session.with(work))
+            .await
+            .unwrap_or_else(|_| Err(ss::lost()))
     }
 }
 
@@ -454,12 +402,9 @@ impl FoldersWindow {
             if window.imp().generation.get() != generation {
                 return;
             }
-            match read.map(|mut r| r.pop()) {
-                Ok(Some(Ok(entries))) => window.build_tree(&entries),
-                Ok(Some(Err(status))) => {
-                    window.failed(&SysvolError::status(status, ""));
-                }
-                Ok(None) => window.failed(&lost()),
+            match ss::only(read, "") {
+                Ok(Some(entries)) => window.build_tree(&entries),
+                Ok(None) => window.failed(&ss::lost()),
                 Err(error) => window.failed(&error),
             }
         });
@@ -467,27 +412,17 @@ impl FoldersWindow {
 
     fn failed(&self, error: &SysvolError) {
         let imp = self.imp();
-        let problem = file_problem(error, &self.files().server);
-        imp.error.set_title(&fill(
-            &tr("The folders of {partage} cannot be read"),
-            &[("partage", &self.files().unc(""))],
-        ));
+        let (title, description) = ss::failure(error, self.files());
+        imp.error.set_title(&title);
         imp.error
-            .set_description(Some(&glib::markup_escape_text(&format!(
-                "{}\n\n{}",
-                problem.message, problem.detail
-            ))));
+            .set_description(Some(&glib::markup_escape_text(&description)));
         imp.state.set_visible_child_name("erreur");
     }
 
     fn folder_nodes(entries: &[sysvol::Entry]) -> Vec<FolderNode> {
-        entries
+        ss::folders(entries)
             .iter()
-            .filter(|e| e.directory)
-            .map(|e| {
-                let name = e.path.rsplit('\\').next().unwrap_or(&e.path);
-                FolderNode::new(name, &e.path)
-            })
+            .map(|(name, path)| FolderNode::new(name, path))
             .collect()
     }
 
@@ -535,9 +470,8 @@ impl FoldersWindow {
             let (Some(window), Some(list)) = (weak.upgrade(), list.upgrade()) else {
                 return;
             };
-            match read.map(|mut r| r.pop()) {
-                Ok(Some(Ok(entries))) => list.fill(Self::folder_nodes(&entries)),
-                Ok(Some(Err(status))) => window.toast_error(&SysvolError::status(status, "")),
+            match ss::only(read, "") {
+                Ok(Some(entries)) => list.fill(Self::folder_nodes(&entries)),
                 Ok(None) => {}
                 Err(error) => window.toast_error(&error),
             }
@@ -600,14 +534,8 @@ impl FoldersWindow {
             if imp.generation.get() != generation || imp.current.borrow().as_ref() != Some(&path) {
                 return;
             }
-            match read.map(|mut r| r.pop()) {
-                Ok(Some(Ok(entries))) => window.fill_files(&entries),
-                Ok(Some(Err(status))) => {
-                    let problem =
-                        file_problem(&SysvolError::status(status, &path), &window.files().server);
-                    imp.files_state.set_label(&problem.message);
-                    imp.files_button.set_sensitive(true);
-                }
+            match ss::only(read, &path) {
+                Ok(Some(entries)) => window.fill_files(&entries),
                 Ok(None) => {}
                 Err(error) => {
                     imp.files_state
@@ -622,16 +550,10 @@ impl FoldersWindow {
         let imp = self.imp();
         empty(&imp.files_list);
         let mut shown = Vec::new();
-        for entry in entries.iter().filter(|e| !e.directory) {
-            let name = entry
-                .path
-                .rsplit('\\')
-                .next()
-                .unwrap_or(&entry.path)
-                .to_owned();
+        for file in ss::files(entries) {
             let row = adw::ActionRow::builder()
-                .title(glib::markup_escape_text(&name).as_str())
-                .subtitle(glib::format_size(entry.size).as_str())
+                .title(glib::markup_escape_text(&file.name).as_str())
+                .subtitle(glib::format_size(file.size).as_str())
                 .build();
             let button = gtk::Button::builder()
                 .icon_name("system-users-symbolic")
@@ -639,11 +561,8 @@ impl FoldersWindow {
                 .tooltip_text(tr("Security"))
                 .build();
             button.add_css_class("flat");
-            button.update_property(&[gtk::accessible::Property::Label(&fill(
-                &tr("Security: {nom}"),
-                &[("nom", &name)],
-            ))]);
-            let (weak, path) = (self.downgrade(), entry.path.clone());
+            button.update_property(&[gtk::accessible::Property::Label(&file.security)]);
+            let (weak, path) = (self.downgrade(), file.path.clone());
             button.connect_clicked(move |_| {
                 if let Some(window) = weak.upgrade() {
                     window.open_security(&path, false);
@@ -656,11 +575,8 @@ impl FoldersWindow {
                 .tooltip_text(tr("Effective Access"))
                 .build();
             access.add_css_class("flat");
-            access.update_property(&[gtk::accessible::Property::Label(&fill(
-                &tr("Effective access: {nom}"),
-                &[("nom", &name)],
-            ))]);
-            let (weak, path) = (self.downgrade(), entry.path.clone());
+            access.update_property(&[gtk::accessible::Property::Label(&file.access)]);
+            let (weak, path) = (self.downgrade(), file.path.clone());
             access.connect_clicked(move |_| {
                 if let Some(window) = weak.upgrade() {
                     window.open_access(&path, false);
@@ -668,18 +584,11 @@ impl FoldersWindow {
             });
             row.add_suffix(&access);
             imp.files_list.append(&row);
-            shown.push((entry.path.clone(), name));
+            shown.push((file.path, file.name));
         }
         let n = shown.len();
         imp.files_list.set_visible(n > 0);
-        imp.files_state.set_label(&if n == 0 {
-            tr("No file in this folder.")
-        } else {
-            fill(
-                &tr_n("{n} file", "{n} files", n as u64),
-                &[("n", &n.to_string())],
-            )
-        });
+        imp.files_state.set_label(&ss::files_text(n));
         *imp.shown.borrow_mut() = shown;
     }
 

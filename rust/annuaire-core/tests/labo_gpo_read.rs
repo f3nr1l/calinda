@@ -86,9 +86,9 @@ print(json.dumps({"gpos": gpos, "links": links, "inheritance": inheritance,
 
 fn ssh_target(dc: &str) -> String {
     let (variable, default) = if dc == DC1 {
-        ("ANNUAIRE_LABO_SSH", "labadmin@192.168.1.27")
+        ("ANNUAIRE_LABO_SSH", "labadmin@dc1.lab.test")
     } else {
-        ("ANNUAIRE_LABO_SSH_DC2", "labadmin@192.168.1.28")
+        ("ANNUAIRE_LABO_SSH_DC2", "labadmin@dc2.lab.test")
     };
     std::env::var(variable).unwrap_or_else(|_| default.into())
 }

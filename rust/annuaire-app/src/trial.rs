@@ -23,6 +23,9 @@
 //! input `dossier-personnel=1` presses « Create Home Folder ».
 //! `ANNUAIRE_ESSAI_CORBEILLE=STEP;;STEP…` (arguments separated by `§`) runs steps in the
 //! « Deleted Objects » window and the history (J9.1, `deleted_trial`).
+//! `ANNUAIRE_ESSAI_COMPTES=STEP;;STEP…` (arguments separated by `§`) drives the actions on the
+//! accounts through the window and their dialogs: creations, password, rename, move, deletion
+//! (J2.6, J9.2, `accounts_trial`).
 //! `ANNUAIRE_ESSAI_MASSE=STEP;;STEP…` (arguments separated by `§`) runs steps of the import,
 //! the export and the changes in bulk (J9.8, J9.9, `bulk_trial`); `ANNUAIRE_ESSAI_MASSE_ARRET=N`
 //! stops the first writing of a series after N batches, and the generated passwords go to
@@ -118,6 +121,12 @@ pub fn arm(window: &crate::window::Window) {
         .filter(|a| !a.is_empty())
     {
         deleted_trial(window, steps.split(";;").map(str::to_owned).collect());
+    }
+    if let Some(steps) = std::env::var("ANNUAIRE_ESSAI_COMPTES")
+        .ok()
+        .filter(|a| !a.is_empty())
+    {
+        accounts_trial(window, steps.split(";;").map(str::to_owned).collect());
     }
     if let Some(steps) = std::env::var("ANNUAIRE_ESSAI_MASSE")
         .ok()
@@ -2449,6 +2458,247 @@ fn deleted_trial(window: &crate::window::Window, steps: Vec<String>) {
             }
         }
         eprintln!("essai corbeille fin");
+    });
+}
+
+// --- Actions on the accounts (J2.6, J9.2) ------------------------------------------------------
+
+/// The dialog of the accounts whose type is `AnnuaireDialogueKIND` (`Groupe`, `OU`…).
+fn account_dialog(kind: &str) -> Option<gtk::Widget> {
+    let name = format!("AnnuaireDialogue{kind}");
+    gtk::Window::list_toplevels().into_iter().find_map(|w| {
+        crate::sheet::all_under(&w)
+            .into_iter()
+            .find(|w| w.type_().name() == name)
+    })
+}
+
+/// The widget of `dialog` whose identifier in its Blueprint is `id`.
+fn dialog_child(dialog: &gtk::Widget, id: &str) -> Option<gtk::Widget> {
+    crate::sheet::all_under(dialog)
+        .into_iter()
+        .find(|w| w.buildable_id().as_deref() == Some(id))
+}
+
+/// Steps on the actions of the accounts, arguments separated by `§`: `domaine§NAME`,
+/// `noeud§PATH` (the node chosen, its table read), `choisir§DN§DN…` (those rows selected),
+/// `action§NAME` (`win.NAME` activated: `nouveau-groupe`, `renommer`…),
+/// `remplir§KIND§ID=VALUE§…` (rows of the dialog `AnnuaireDialogueKIND` by their Blueprint
+/// identifier: text, `1`/`0` for a switch, position for a list; `$VAR` reads the variable
+/// `VAR`, for a password), `ligne§KIND§TEXT` (the row of the list whose title or subtitle is
+/// `TEXT` chosen), `continuer§KIND` (« Continue »), `bandeau§KIND` (the banner written),
+/// `alerte` (the alert shown written, then closed), `suppression§TEXT` (`TEXT` typed in the
+/// confirmation of a deletion, then « Delete » if it is enabled), `appliquer` (the preview
+/// applied once verified; closed if its check found problems), `pause§MS`. Each step waits for the end of the previous one.
+fn accounts_trial(window: &crate::window::Window, steps: Vec<String>) {
+    use adw::prelude::*;
+    let weak = window.downgrade();
+    glib::spawn_future_local(async move {
+        for step in steps {
+            let Some(window) = weak.upgrade() else { return };
+            let p: Vec<&str> = step.split('§').collect();
+            let arg = |i: usize| p.get(i).copied().unwrap_or_default();
+            let start = std::time::Instant::now();
+            let dialog = || account_dialog(arg(1));
+            match arg(0) {
+                "domaine" => {
+                    let _ = WidgetExt::activate_action(
+                        &window,
+                        "win.ouvrir-profil",
+                        Some(&arg(1).to_variant()),
+                    );
+                    if until(LIMIT, || window.source()).await.is_none() {
+                        eprintln!("essai comptes : domaine non ouvert");
+                        return;
+                    }
+                }
+                "noeud" => {
+                    let path = arg(1).to_owned();
+                    if until(LIMIT, || window.trial_select(&path).then_some(()))
+                        .await
+                        .is_none()
+                    {
+                        eprintln!("essai comptes : nœud {path} introuvable");
+                        return;
+                    }
+                    glib::timeout_future(Duration::from_millis(3000)).await;
+                    eprintln!("essai comptes table : {} lignes", window.table_dns().len());
+                }
+                "choisir" => {
+                    let dns: Vec<String> = p.iter().skip(1).map(|d| (*d).to_owned()).collect();
+                    let found = until(Duration::from_secs(30), || {
+                        (window.trial_select_dns(&dns) == dns.len()).then_some(())
+                    })
+                    .await;
+                    eprintln!(
+                        "essai comptes choisis : {} sur {}",
+                        window.trial_selected_dns().len(),
+                        dns.len()
+                    );
+                    if found.is_none() {
+                        return;
+                    }
+                }
+                "action" => {
+                    let name = format!("win.{}", arg(1));
+                    let done = WidgetExt::activate_action(&window, &name, None).is_ok();
+                    eprintln!("essai comptes action {} : {done}", arg(1));
+                    glib::timeout_future(Duration::from_millis(300)).await;
+                }
+                "remplir" => {
+                    let Some(d) = until(LIMIT, dialog).await else {
+                        eprintln!("essai comptes : pas de dialogue {}", arg(1));
+                        return;
+                    };
+                    for piece in p.iter().skip(2) {
+                        let Some((id, value)) = piece.split_once('=') else {
+                            continue;
+                        };
+                        let value = match value.strip_prefix('$') {
+                            Some(var) => std::env::var(var).unwrap_or_default(),
+                            None => value.to_owned(),
+                        };
+                        let Some(w) = dialog_child(&d, id) else {
+                            eprintln!("essai comptes : {id} absent de {}", arg(1));
+                            continue;
+                        };
+                        if let Some(row) = w.downcast_ref::<adw::SwitchRow>() {
+                            row.set_active(value == "1");
+                        } else if let Some(row) = w.downcast_ref::<adw::ComboRow>() {
+                            row.set_selected(value.parse().unwrap_or(0));
+                        } else if let Some(row) = w.downcast_ref::<adw::EntryRow>() {
+                            row.set_text(&value);
+                        } else {
+                            eprintln!("essai comptes : {id} ne se remplit pas");
+                        }
+                    }
+                }
+                "ligne" => {
+                    let wanted = arg(2);
+                    let row = until(Duration::from_secs(30), || {
+                        let d = dialog()?;
+                        crate::sheet::all_under(&d)
+                            .into_iter()
+                            .filter_map(|w| w.downcast::<adw::ActionRow>().ok())
+                            .find(|r| {
+                                r.title() == wanted || r.subtitle().is_some_and(|s| s == wanted)
+                            })
+                    })
+                    .await;
+                    let selected = row.as_ref().is_some_and(|r| {
+                        let list = r.parent().and_downcast::<gtk::ListBox>();
+                        if let Some(list) = list {
+                            list.select_row(Some(r.upcast_ref::<gtk::ListBoxRow>()));
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    eprintln!("essai comptes ligne « {wanted} » : {selected}");
+                    if !selected {
+                        return;
+                    }
+                }
+                "continuer" => {
+                    let button = until(Duration::from_secs(30), || {
+                        dialog_child(&dialog()?, "confirm_button")
+                            .and_downcast::<gtk::Button>()
+                            .filter(WidgetExt::is_sensitive)
+                    })
+                    .await;
+                    let Some(button) = button else {
+                        eprintln!("essai comptes : « Continuer » inactif dans {}", arg(1));
+                        return;
+                    };
+                    button.emit_clicked();
+                    glib::timeout_future(Duration::from_millis(300)).await;
+                }
+                "bandeau" => {
+                    let banner = until(Duration::from_secs(30), || {
+                        crate::sheet::all_under(&dialog()?)
+                            .into_iter()
+                            .find_map(|w| w.downcast::<adw::Banner>().ok())
+                            .filter(adw::Banner::is_revealed)
+                    })
+                    .await;
+                    eprintln!(
+                        "essai comptes bandeau {} : {}",
+                        arg(1),
+                        banner.map(|b| b.title().to_string()).unwrap_or_default()
+                    );
+                }
+                "alerte" => {
+                    let Some(alert) =
+                        until(Duration::from_secs(30), find::<adw::AlertDialog>).await
+                    else {
+                        eprintln!("essai comptes alerte : aucune");
+                        continue;
+                    };
+                    eprintln!(
+                        "essai comptes alerte : {} | {}",
+                        alert.heading().unwrap_or_default(),
+                        alert.body()
+                    );
+                    alert.force_close();
+                    glib::timeout_future(Duration::from_millis(300)).await;
+                }
+                "suppression" => {
+                    let Some(alert) =
+                        until(Duration::from_secs(30), find::<adw::AlertDialog>).await
+                    else {
+                        eprintln!("essai comptes suppression : pas de confirmation");
+                        return;
+                    };
+                    if let Some(entry) = alert.extra_child().and_downcast::<gtk::Entry>() {
+                        entry.set_text(arg(1));
+                    }
+                    let enabled = alert.is_response_enabled("supprimer");
+                    eprintln!(
+                        "essai comptes suppression : {} | « Supprimer » actif : {enabled}",
+                        alert.heading().unwrap_or_default()
+                    );
+                    if !enabled {
+                        alert.force_close();
+                        return;
+                    }
+                    alert.emit_by_name_with_details::<()>(
+                        "response",
+                        glib::Quark::from_str("supprimer"),
+                        &[&"supprimer"],
+                    );
+                    alert.force_close();
+                }
+                "appliquer" => {
+                    let Some(preview) = until(LIMIT, || {
+                        find::<crate::writes::PreviewDialog>()
+                            .filter(crate::writes::PreviewDialog::trial_verified)
+                    })
+                    .await
+                    else {
+                        eprintln!("essai comptes : pas d'aperçu");
+                        return;
+                    };
+                    eprintln!(
+                        "essai comptes aperçu vérifié en {:.3} s : {}",
+                        start.elapsed().as_secs_f64(),
+                        preview.trial_problems().replace('\n', " | ")
+                    );
+                    let applied = preview.trial_apply();
+                    eprintln!("essai comptes appliqué : {applied}");
+                    if !applied {
+                        // A preview whose check found problems is closed, as « Cancel ».
+                        preview.close();
+                    }
+                    glib::timeout_future(Duration::from_millis(1500)).await;
+                }
+                "pause" => {
+                    let ms = arg(1).parse().unwrap_or(1000);
+                    glib::timeout_future(Duration::from_millis(ms)).await;
+                }
+                other => eprintln!("essai comptes : étape inconnue {other}"),
+            }
+        }
+        eprintln!("essai comptes fin");
     });
 }
 

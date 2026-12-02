@@ -450,9 +450,9 @@ pub fn repository() -> PathBuf {
 /// SSH target of a Samba DC (`dc1`, `dc2` or its full name).
 pub fn ssh_target(dc: &str) -> String {
     if dc.starts_with("dc2") {
-        std::env::var("ANNUAIRE_LABO_SSH_DC2").unwrap_or_else(|_| "labadmin@192.168.1.28".into())
+        std::env::var("ANNUAIRE_LABO_SSH_DC2").unwrap_or_else(|_| "labadmin@dc2.lab.test".into())
     } else {
-        std::env::var("ANNUAIRE_LABO_SSH").unwrap_or_else(|_| "labadmin@192.168.1.27".into())
+        std::env::var("ANNUAIRE_LABO_SSH").unwrap_or_else(|_| "labadmin@dc1.lab.test".into())
     }
 }
 

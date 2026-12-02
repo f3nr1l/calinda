@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 René Onier
+
+[package]
+name = "calinda-bridge"
+description = "Bridge between the core of Calinda and its macOS interface: high-level operations and plain records for Swift, through uniffi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "calinda_bridge"
+# `staticlib` for the application, `lib` for the unit tests.
+crate-type = ["staticlib", "lib"]
+
+[features]
+default = ["vendored-openssl"]
+# OpenSSL built from its sources and linked statically: the application then depends on the
+# system only. Without it, the OpenSSL found by `openssl-sys` (Homebrew) is linked dynamically.
+vendored-openssl = ["openssl/vendored"]
+
+[dependencies]
+# SIDs and descriptors of the share and NTFS permissions, names of the DNS types for the
+# dialog of a record; already in the tree of the core.
+annuaire-codecs = { path = "../../rust/annuaire-codecs" }
+annuaire-core = { path = "../../rust/annuaire-core" }
+annuaire-views = { path = "../../rust/annuaire-views" }
+uniffi = { workspace = true }
+# Only named for its `vendored` feature; the core uses it.
+openssl = "0.10"
+# The profiles file; already in the tree of the core.
+serde_json = { version = "1", features = ["preserve_order"] }
+# `poll` on the socket of DNS-SD; already in the tree of the core.
+libc = "0.2"
+
+# The generated scaffolding needs `unsafe`, and so do the calls to DNS-SD: the lints of the
+# crates of the project (`unsafe_code = "forbid"`) cannot apply here.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+# The answers of the DNS are untrusted bytes: no index or slice that can panic.
+indexing_slicing = "warn"

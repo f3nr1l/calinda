@@ -12,7 +12,7 @@
 
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -49,9 +49,21 @@ pub struct ResolveError {
     pub origin: Option<Origin>,
 }
 
-/// The resolver of the host: SRV records through `/etc/resolv.conf`.
+/// The resolver of the host: SRV records through `/etc/resolv.conf`, or through the resolver
+/// installed by [`install_system_resolver`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DnsResolver;
+
+static SYSTEM_RESOLVER: OnceLock<Box<dyn Resolver>> = OnceLock::new();
+
+/// Makes [`DnsResolver`] ask `resolver` instead of the servers of `/etc/resolv.conf`, for the
+/// whole process; false if one was already installed. For the platforms where that file does
+/// not tell which server answers for a domain: on macOS it names the primary resolver only,
+/// not the ones a VPN adds per domain (`scutil --dns`). The system API that knows them is an
+/// `unsafe` call, so the implementation belongs to the interface, which installs it at start.
+pub fn install_system_resolver(resolver: Box<dyn Resolver>) -> bool {
+    SYSTEM_RESOLVER.set(resolver).is_ok()
+}
 
 impl From<crate::srv::SrvError> for ResolveError {
     fn from(error: crate::srv::SrvError) -> Self {
@@ -70,6 +82,9 @@ impl From<crate::srv::SrvError> for ResolveError {
 
 impl Resolver for DnsResolver {
     fn dcs(&self, domain: &str) -> Result<Vec<String>, ResolveError> {
+        if let Some(system) = SYSTEM_RESOLVER.get() {
+            return system.dcs(domain);
+        }
         let conf = crate::srv::ResolvConf::system();
         Ok(crate::srv::find_dcs(&conf, domain)?
             .into_iter()
@@ -78,6 +93,9 @@ impl Resolver for DnsResolver {
     }
 
     fn pdc(&self, domain: &str) -> Result<Option<String>, ResolveError> {
+        if let Some(system) = SYSTEM_RESOLVER.get() {
+            return system.pdc(domain);
+        }
         let conf = crate::srv::ResolvConf::system();
         Ok(crate::srv::find_pdc(&conf, domain)?.map(|r| r.target))
     }

@@ -403,6 +403,51 @@ pub fn pem_certificates(pem: &[u8]) -> Vec<&[u8]> {
     blocks
 }
 
+/// Checks that `certificate` (DER) is the one of `dc`, with the rules of OpenSSL: the
+/// subjectAltName, else the common name. For macOS, where `native-tls` is Security.framework:
+/// it refuses a certificate without subjectAltName ("A host name mismatch has occurred."),
+/// and the one Samba generates has a common name only, which OpenSSL accepts under Linux. So
+/// the handshake validates there the chain against the CA of the profile, not the name, and
+/// the name is checked here before anything is sent on the connection.
+#[cfg(any(target_os = "macos", test))]
+fn check_host_name(certificate: Option<&[u8]>, dc: &str) -> Result<(), LdapError> {
+    use openssl::stack::Stack;
+    use openssl::x509::store::X509StoreBuilder;
+    use openssl::x509::verify::{X509VerifyFlags, X509VerifyParam};
+    use openssl::x509::{X509, X509StoreContext};
+
+    let refused = |detail: &str| {
+        LdapError::new(
+            code::CONNECT_ERROR,
+            format!("certificate of {dc}: {detail}"),
+        )
+    };
+    let Some(der) = certificate else {
+        return Err(refused("none presented"));
+    };
+    let verified = (|| {
+        let leaf = X509::from_der(der)?;
+        // The chain is already validated: the certificate is its own anchor here.
+        let mut param = X509VerifyParam::new()?;
+        param.set_flags(X509VerifyFlags::PARTIAL_CHAIN)?;
+        param.set_host(dc)?;
+        let mut store = X509StoreBuilder::new()?;
+        store.add_cert(leaf.clone())?;
+        store.set_param(&param)?;
+        let store = store.build();
+        let chain = Stack::new()?;
+        X509StoreContext::new()?.init(&store, &leaf, &chain, |context| {
+            let valid = context.verify_cert()?;
+            Ok((valid, context.error()))
+        })
+    })();
+    match verified {
+        Ok((true, _)) => Ok(()),
+        Ok((false, error)) => Err(refused(error.error_string())),
+        Err(error) => Err(refused(&error.to_string())),
+    }
+}
+
 /// Opens bound sessions with the DCs of a profile.
 #[derive(Debug, Clone)]
 pub struct Ldap3Dialer {
@@ -458,6 +503,9 @@ impl Ldap3Dialer {
             }
             let mut builder = native_tls::TlsConnector::builder();
             builder.disable_built_in_roots(true);
+            // The name is checked after the handshake (`check_host_name`).
+            #[cfg(target_os = "macos")]
+            builder.danger_accept_invalid_hostnames(true);
             for block in certificates {
                 let certificate = native_tls::Certificate::from_pem(block).map_err(|e| {
                     LdapError::new(code::CONNECT_ERROR, format!("CA certificate {ca:?}: {e}"))
@@ -475,7 +523,10 @@ impl Ldap3Dialer {
         let url = format!("{scheme}://{dc}:{port}");
         // `ldap/<dc>@<REALM>`: a Kerberos name, never canonicalized (ADR 0016).
         let service = format!("{dc}@{}", self.profile.realm());
+        let realm = self.profile.realm();
         let operation = self.delays.operation;
+        #[cfg(target_os = "macos")]
+        let host = mode.tls().then(|| dc.to_owned());
         let ldap = runtime().block_on(async move {
             let (connection, mut ldap) = LdapConnAsync::with_settings(settings, &url)
                 .await
@@ -483,9 +534,17 @@ impl Ldap3Dialer {
             tokio::spawn(async move {
                 let _ = connection.drive().await;
             });
+            #[cfg(target_os = "macos")]
+            if let Some(host) = host {
+                let certificate = ldap.get_peer_certificate().await.map_err(connect_error)?;
+                check_host_name(certificate.as_deref(), &host)?;
+            }
+            // The credential of the realm, not the default one of the cache (`credential`).
+            let cred = crate::kerberos::credential(&realm)
+                .map_err(|e| LdapError::gssapi(&e.to_string()))?;
             let result = ldap
                 .with_timeout(operation)
-                .sasl_gssapi_bind(&service)
+                .sasl_gssapi_cred_bind(cred.into(), &service)
                 .await
                 .map_err(operation_error)?;
             check(result)?;
@@ -515,6 +574,61 @@ impl crate::connection::Dialer for Ldap3Dialer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A self-signed certificate with this common name and these DNS names.
+    fn certificate(common_name: &str, dns: &[&str]) -> Vec<u8> {
+        use openssl::asn1::Asn1Time;
+        use openssl::ec::{EcGroup, EcKey};
+        use openssl::hash::MessageDigest;
+        use openssl::nid::Nid;
+        use openssl::pkey::PKey;
+        use openssl::x509::extension::SubjectAlternativeName;
+        use openssl::x509::{X509Builder, X509NameBuilder};
+
+        let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap();
+        let key = PKey::from_ec_key(EcKey::generate(&group).unwrap()).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_nid(Nid::COMMONNAME, common_name)
+            .unwrap();
+        let name = name.build();
+        let mut builder = X509Builder::new().unwrap();
+        builder.set_version(2).unwrap();
+        builder.set_subject_name(&name).unwrap();
+        builder.set_issuer_name(&name).unwrap();
+        builder.set_pubkey(&key).unwrap();
+        builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        builder
+            .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        if !dns.is_empty() {
+            let mut names = SubjectAlternativeName::new();
+            for name in dns {
+                names.dns(name);
+            }
+            let extension = names.build(&builder.x509v3_context(None, None)).unwrap();
+            builder.append_extension(extension).unwrap();
+        }
+        builder.sign(&key, MessageDigest::sha256()).unwrap();
+        builder.build().to_der().unwrap()
+    }
+
+    #[test]
+    fn host_name_of_a_certificate() {
+        // As Samba generates it: a common name, no subjectAltName.
+        let samba = certificate("DC1.lab.test", &[]);
+        assert!(check_host_name(Some(&samba), "dc1.lab.test").is_ok());
+        let other = check_host_name(Some(&samba), "dc2.lab.test").unwrap_err();
+        assert_eq!(other.code, code::CONNECT_ERROR);
+        // With a subjectAltName, the common name no longer counts.
+        let windows = certificate("wdc1.win.test", &["WDC1.win.test"]);
+        assert!(check_host_name(Some(&windows), "wdc1.win.test").is_ok());
+        let named = certificate("dc1.lab.test", &["autre.lab.test"]);
+        assert!(check_host_name(Some(&named), "dc1.lab.test").is_err());
+        assert!(check_host_name(None, "dc1.lab.test").is_err());
+        assert!(check_host_name(Some(b"not a certificate"), "dc1.lab.test").is_err());
+    }
 
     #[test]
     fn splits_a_pem_bundle() {

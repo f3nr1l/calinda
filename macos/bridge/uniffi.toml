@@ -1,0 +1,4 @@
+[bindings.swift]
+module_name = "CalindaBridge"
+ffi_module_name = "CalindaBridgeFFI"
+generate_immutable_records = true

@@ -11,17 +11,13 @@ use adw::prelude::*;
 use adw::subclass::prelude::*;
 use annuaire_core::cache::Source;
 use annuaire_core::source::Item;
+use annuaire_views::member_picker::{self as mp, PickerEnd, PickerPage};
 use gtk::{gio, glib};
 
 use crate::errors;
 use crate::feed::Feed;
-use crate::i18n::{fill, tr, tr_n};
 use crate::objects::Element;
-use crate::sheet_views::{self as sv, ElementView};
-use crate::views;
-
-/// Results shown at once; « Show more » shows the next slice (`RESULTATS_MAX`).
-const MAX_RESULTS: u32 = 50;
+use crate::sheet_views::ElementView;
 
 /// What a chosen result is given to.
 pub type Add = Box<dyn Fn(ElementView)>;
@@ -56,11 +52,9 @@ mod imp {
         pub source: OnceCell<Arc<dyn Source>>,
         pub add: OnceCell<super::Add>,
         pub search: RefCell<Option<Rc<Feed>>>,
-        /// Shown results; `all` holds every result received.
+        /// Shown results; the picker holds every result received.
         pub results: OnceCell<gtk::gio::ListStore>,
-        pub all: RefCell<Vec<super::Element>>,
-        /// The search ended with an error (shown once nothing came).
-        pub failed: RefCell<Option<String>>,
+        pub picker: RefCell<annuaire_views::member_picker::Picker>,
     }
 
     impl std::fmt::Debug for MembersDialog {
@@ -123,7 +117,7 @@ fn result_row(element: &glib::Object) -> gtk::Widget {
         .title_lines(1)
         .subtitle_lines(1)
         .activatable(true)
-        .tooltip_text(tr("Add to the Members"))
+        .tooltip_text(mp::result_tooltip())
         .build();
     row.add_prefix(&gtk::Image::from_icon_name(&view.icon));
     row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
@@ -157,6 +151,7 @@ impl MembersDialog {
         if let Some(feed) = self.imp().search.take() {
             feed.cancel();
         }
+        self.imp().picker.borrow_mut().stop();
     }
 
     /// `search`.
@@ -164,14 +159,16 @@ impl MembersDialog {
         self.stop();
         let imp = self.imp();
         self.results().remove_all();
-        imp.all.borrow_mut().clear();
-        imp.failed.replace(None);
-        self.count();
-        let Some(filter) = sv::candidates_filter(&imp.member_entry.text()) else {
-            imp.search_state.set_visible_child_name("invite");
+        let filter = imp.picker.borrow_mut().begin(&imp.member_entry.text());
+        let page = imp.picker.borrow().page();
+        imp.search_state.set_visible_child_name(match page {
+            PickerPage::Invitation => "invite",
+            PickerPage::Results => "resultats",
+        });
+        let Some(filter) = filter else {
+            self.count();
             return;
         };
-        imp.search_state.set_visible_child_name("resultats");
         let source = imp.source.get().expect("set by new").clone();
         let domain = source.profile().domain.clone();
         let (deliver_to, finish_to) = (self.downgrade(), self.downgrade());
@@ -181,19 +178,16 @@ impl MembersDialog {
                 let Some(dialog) = deliver_to.upgrade() else {
                     return;
                 };
-                let elements: Vec<Element> = items
-                    .iter()
-                    .map(|i| Element::new(sv::element_from_item(i)))
+                let shown: Vec<glib::Object> = dialog
+                    .imp()
+                    .picker
+                    .borrow_mut()
+                    .receive(&items)
+                    .into_iter()
+                    .map(|view| Element::new(view).upcast())
                     .collect();
                 let results = dialog.results();
-                let room = MAX_RESULTS.saturating_sub(results.n_items()) as usize;
-                let shown: Vec<glib::Object> = elements
-                    .iter()
-                    .take(room)
-                    .map(|e| e.clone().upcast())
-                    .collect();
                 results.splice(results.n_items(), 0, &shown);
-                dialog.imp().all.borrow_mut().extend(elements);
                 dialog.count();
             },
             move |error| {
@@ -203,19 +197,15 @@ impl MembersDialog {
                 let imp = dialog.imp();
                 imp.search.take();
                 let message = error.map(|e| errors::search_problem(&e, &domain).message);
-                let none = imp.all.borrow().is_empty();
+                let end = imp.picker.borrow_mut().finish(message);
                 dialog.count();
-                match (message, none) {
-                    (Some(message), true) => {
-                        imp.search_message.set_title(&message);
+                match end {
+                    PickerEnd::Empty(title) => {
+                        imp.search_message.set_title(&title);
                         imp.search_state.set_visible_child_name("vide");
                     }
-                    (Some(message), false) => imp.candidates_count.set_label(&message),
-                    (None, true) => {
-                        imp.search_message.set_title(&tr("No results"));
-                        imp.search_state.set_visible_child_name("vide");
-                    }
-                    (None, false) => {}
+                    PickerEnd::Failed(message) => imp.candidates_count.set_label(&message),
+                    PickerEnd::Done => {}
                 }
             },
         );
@@ -226,46 +216,21 @@ impl MembersDialog {
     /// `_compter`.
     fn count(&self) {
         let imp = self.imp();
-        let shown = self.results().n_items() as usize;
-        let received = imp.all.borrow().len();
-        let reading = imp.search.borrow().is_some();
-        imp.more_button.set_visible(shown < received);
-        let text = if shown < received || reading {
-            let text = fill(
-                &tr("{montres} results shown out of {recus}"),
-                &[
-                    ("montres", &views::number(shown as u64)),
-                    ("recus", &views::number(received as u64)),
-                ],
-            );
-            if reading {
-                fill(&tr("{texte}, reading…"), &[("texte", &text)])
-            } else {
-                text
-            }
-        } else {
-            fill(
-                &tr_n("{n} result", "{n} results", received as u64),
-                &[("n", &views::number(received as u64))],
-            )
-        };
-        imp.candidates_count.set_label(&text);
+        let count = imp.picker.borrow().count();
+        imp.more_button.set_visible(count.more);
+        imp.candidates_count.set_label(&count.text);
     }
 
     /// `show_more`.
     fn show_more(&self) {
         let imp = self.imp();
-        let results = self.results();
-        let start = results.n_items();
-        let next: Vec<glib::Object> = imp
-            .all
-            .borrow()
-            .iter()
-            .skip(start as usize)
-            .take(MAX_RESULTS as usize)
-            .map(|e| e.clone().upcast())
+        let (start, next) = imp.picker.borrow_mut().show_more();
+        let next: Vec<glib::Object> = next
+            .into_iter()
+            .map(|view| Element::new(view).upcast())
             .collect();
-        results.splice(start, 0, &next);
+        let start = u32::try_from(start).unwrap_or(u32::MAX);
+        self.results().splice(start, 0, &next);
         self.count();
         // The focus goes to the first result added (the button may disappear).
         if let Some(row) = imp.candidates_list.row_at_index(start as i32) {
@@ -276,20 +241,14 @@ impl MembersDialog {
     /// `_choisi`.
     fn chosen(&self, row: &gtk::ListBoxRow) {
         let dn = row.widget_name();
-        let element = self
-            .imp()
-            .all
-            .borrow()
-            .iter()
-            .find(|e| e.view().dn == dn.as_str())
-            .cloned();
-        let (Some(element), Some(add)) = (element, self.imp().add.get()) else {
+        let view = self.imp().picker.borrow().choose(dn.as_str());
+        let (Some(view), Some(add)) = (view, self.imp().add.get()) else {
             return;
         };
-        add(element.view().clone());
+        add(view);
         row.set_sensitive(false);
         if let Some(row) = row.downcast_ref::<adw::ActionRow>() {
-            row.set_subtitle(&tr("Added (pending)"));
+            row.set_subtitle(&mp::chosen_text());
         }
     }
 

@@ -6,7 +6,9 @@
 //! the changeset (`annuaire_core::actions`); the write goes through `writes::propose`
 //! (preview, confirmation). The dialog stays open during the preview and closes if the
 //! report is complete: an input is not lost when the preview is cancelled. Structures in
-//! `dialogue-*.blp`; logic of the inputs in `account_views`.
+//! `dialogue-*.blp`; the forms, their checks and their changesets in
+//! `annuaire_views::account_actions`: a dialog reads its rows into a form and shows what the
+//! form answers.
 //!
 //! Passwords: read from the `Adw.PasswordEntryRow` when the changeset is built, then the
 //! fields are emptied. The password lives in memory in the changeset (value of `unicodePwd`)
@@ -18,18 +20,18 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use annuaire_codecs::uac::Scope as GroupScope;
-use annuaire_core::actions::{self, ActionError, NewUser, ReadObject};
+use annuaire_core::actions::ReadObject;
 use annuaire_core::cache::Source;
 use annuaire_core::changes::{Changeset, Issue, Report};
-use annuaire_core::home_folder;
 use annuaire_core::source::Item;
+use annuaire_views::account_actions::{
+    self as aa, ComputerForm, ContactForm, Destinations, GroupForm, OuForm, PasswordForm,
+    RenameForm, UserForm,
+};
 use gtk::{gio, glib};
 
 use crate::account_views as av;
 use crate::feed::Feed;
-use crate::i18n::{fill, tr};
-use crate::sheet_views as sv;
 use crate::writes::{self, Options};
 
 /// What follows a complete report (the protection of a new OU).
@@ -43,18 +45,18 @@ fn show_problem(banner: &adw::Banner, problem: Option<&str>) -> bool {
     !text.is_empty()
 }
 
-/// Proposes the changeset built; the dialog closes once it is entirely applied
-/// (`_proposer`).
+/// Proposes the changeset built, or shows why it cannot be; the dialog closes once it is
+/// entirely applied (`_proposer`).
 fn propose_from(
     dialog: &adw::Dialog,
     banner: &adw::Banner,
-    built: Result<Changeset, ActionError>,
+    built: Result<Changeset, String>,
     after: Option<After>,
 ) {
     let changeset = match built {
         Ok(c) => c,
-        Err(e) => {
-            show_problem(banner, Some(&av::action_error(&e)));
+        Err(problem) => {
+            show_problem(banner, Some(&problem));
             return;
         }
     };
@@ -168,7 +170,7 @@ dialog_type!(
         parent: RefCell<String>,
         domain: RefCell<String>,
         // Values proposed while the user did not change them by hand.
-        proposed: RefCell<[String; 3]>,
+        proposed: RefCell<annuaire_views::account_actions::UserProposals>,
     },
     [
         "names_changed" => |d, _| { d.names_changed(); None },
@@ -188,111 +190,86 @@ impl UserDialog {
         dialog
     }
 
-    fn follow(&self, entry: &adw::EntryRow, rank: usize, value: String) {
-        let mut proposed = self.imp().proposed.borrow_mut();
-        if let Some(slot) = proposed.get_mut(rank) {
-            if entry.text() == slot.as_str() {
-                entry.set_text(&value);
-            }
-            *slot = value;
+    /// The rows, as typed.
+    fn form(&self) -> UserForm {
+        let imp = self.imp();
+        let text = |e: &adw::EntryRow| e.text().to_string();
+        UserForm {
+            given_name: text(&imp.given_name_entry),
+            surname: text(&imp.name_entry),
+            full_name: text(&imp.full_name_entry),
+            identifier: text(&imp.identifier_entry),
+            upn: text(&imp.upn_entry),
+            password: imp.password_entry.text().to_string(),
+            confirmation: imp.confirmation_entry.text().to_string(),
+            change_at_next_logon: imp.change_switch.is_active(),
+            enable: imp.enable_switch.is_active(),
+            profile_path: text(&imp.profile_entry),
+            home_drive: text(&imp.drive_entry),
+            home_directory: text(&imp.home_entry),
         }
     }
 
     fn names_changed(&self) {
         let imp = self.imp();
-        let (given, surname) = (imp.given_name_entry.text(), imp.name_entry.text());
-        self.follow(&imp.full_name_entry, 0, av::full_name(&given, &surname));
-        self.follow(
-            &imp.identifier_entry,
-            1,
-            av::proposed_identifier(&given, &surname),
-        );
+        // The borrow ends before a row is set: setting the logon name calls
+        // `identifier_changed`.
+        let (full_name, identifier) = imp.proposed.borrow_mut().names_changed(&self.form());
+        if let Some(full_name) = full_name {
+            imp.full_name_entry.set_text(&full_name);
+        }
+        if let Some(identifier) = identifier {
+            imp.identifier_entry.set_text(&identifier);
+        }
     }
 
     fn identifier_changed(&self) {
         let imp = self.imp();
-        let identifier = imp.identifier_entry.text().trim().to_owned();
-        let domain = imp.domain.borrow().clone();
-        self.follow(&imp.upn_entry, 2, av::proposed_upn(&identifier, &domain));
+        let upn = imp
+            .proposed
+            .borrow_mut()
+            .identifier_changed(&self.form(), &imp.domain.borrow());
+        if let Some(upn) = upn {
+            imp.upn_entry.set_text(&upn);
+        }
     }
 
     fn confirm(&self) {
         let imp = self.imp();
-        let identifier = imp.identifier_entry.text().trim().to_owned();
-        let (password, confirmation) = (
-            imp.password_entry.text().to_string(),
-            imp.confirmation_entry.text().to_string(),
-        );
-        let enable = imp.enable_switch.is_active();
-        let problem = av::name_problem(&imp.full_name_entry.text())
-            .or_else(|| av::identifier_problem(&identifier))
-            .or_else(|| av::password_problem(&password, &confirmation, enable));
-        if show_problem(&imp.message, problem.as_deref()) {
+        let form = self.form();
+        if show_problem(&imp.message, form.problem().as_deref()) {
             return;
         }
         imp.password_entry.set_text("");
         imp.confirmation_entry.set_text("");
-        let user = NewUser {
-            full_name: imp.full_name_entry.text().to_string(),
-            identifier,
-            upn: imp.upn_entry.text().to_string(),
-            given_name: imp.given_name_entry.text().to_string(),
-            surname: imp.name_entry.text().to_string(),
-            password: (!password.is_empty()).then_some(password),
-            change_at_next_logon: imp.change_switch.is_active(),
-            enable,
-            profile_path: imp.profile_entry.text().to_string(),
-            home_drive: imp.drive_entry.text().trim().to_owned(),
-            home_directory: imp.home_entry.text().to_string(),
+        let creation = match form.creation(&imp.parent.borrow()) {
+            Ok(creation) => creation,
+            Err(problem) => {
+                propose_from(self.upcast_ref(), &imp.message, Err(problem), None);
+                return;
+            }
         };
-        let built = actions::create_user(&imp.parent.borrow(), &user);
-        let directory =
-            home_folder::expand_username(user.home_directory.trim(), user.identifier.trim());
-        let (Ok(changeset), false, Some(context)) = (
-            &built,
-            user.home_drive.is_empty() || home_folder::Unc::parse(&directory).is_none(),
-            writes::context(self),
-        ) else {
-            propose_from(self.upcast_ref(), &imp.message, built, None);
+        let (Some(step), Some(context)) = (creation.home_folder, writes::context(self)) else {
+            propose_from(
+                self.upcast_ref(),
+                &imp.message,
+                Ok(creation.changeset),
+                None,
+            );
             return;
         };
         // A drive connected to a folder of a share (ADR 0027): the folder created with the
         // account, in the same changeset, if it does not exist.
-        let mut changeset = changeset.clone();
-        let dn = changeset
-            .operations
-            .first()
-            .map(|o| o.dn().to_owned())
-            .unwrap_or_default();
-        let sam = user.identifier.clone();
+        let changeset = creation.changeset;
         let connection = context.connection.clone();
         let domain = context.profile.domain.clone();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let planned = gio::spawn_blocking(move || {
-                home_folder::plan_new(&connection, &dn, &sam, &directory)
-            })
-            .await;
+            let planned =
+                gio::spawn_blocking(move || step.plan(&connection, &domain, changeset)).await;
             let Some(dialog) = weak.upgrade() else { return };
-            let imp = dialog.imp();
-            match planned {
-                Ok(Ok(plan)) => {
-                    match plan {
-                        Some(home_folder::Plan::Create(op)) => changeset.operations.push(*op),
-                        Some(home_folder::Plan::Exists { unc }) => {
-                            changeset.remarks.push(sv::folder_exists_remark(&unc));
-                        }
-                        None => {}
-                    }
-                    propose_from(dialog.upcast_ref(), &imp.message, Ok(changeset), None);
-                }
-                Ok(Err(error)) => {
-                    show_problem(
-                        &imp.message,
-                        Some(&crate::errors::home_folder_message(&error, &domain)),
-                    );
-                }
-                Err(_) => {}
+            if let Ok(planned) = planned {
+                propose_from(dialog.upcast_ref(), &dialog.imp().message, planned, None);
             }
         });
     }
@@ -314,12 +291,6 @@ impl UserDialog {
 
 // --- New group ---------------------------------------------------------------------------------
 
-const SCOPES: [GroupScope; 3] = [
-    GroupScope::Global,
-    GroupScope::DomainLocal,
-    GroupScope::Universal,
-];
-
 dialog_type!(
     group_imp, GroupDialog, "AnnuaireDialogueGroupe",
     "/io/github/f3nr1l/Calinda/ui/dialogue-groupe.ui",
@@ -332,7 +303,7 @@ dialog_type!(
         scope_combo: adw::ComboRow,
         security_switch: adw::SwitchRow,
     },
-    { parent: RefCell<String>, proposed: RefCell<String> },
+    { parent: RefCell<String>, proposed: RefCell<annuaire_views::account_actions::Proposal> },
     [
         "name_changed" => |d, _| { d.name_changed(); None },
         "confirm" => |d, _| { d.confirm(); None },
@@ -348,38 +319,28 @@ impl GroupDialog {
         dialog
     }
 
+    fn form(&self) -> GroupForm {
+        let imp = self.imp();
+        GroupForm {
+            name: imp.name_entry.text().to_string(),
+            identifier: imp.identifier_entry.text().to_string(),
+            description: imp.description_entry.text().to_string(),
+            scope: usize::try_from(imp.scope_combo.selected()).unwrap_or(0),
+            security: imp.security_switch.is_active(),
+        }
+    }
+
     fn name_changed(&self) {
         let imp = self.imp();
-        let name = imp.name_entry.text().trim().to_owned();
-        if imp.identifier_entry.text() == imp.proposed.borrow().as_str() {
-            imp.identifier_entry.set_text(&name);
+        let proposed = self.form().name_changed(&mut imp.proposed.borrow_mut());
+        if let Some(identifier) = proposed {
+            imp.identifier_entry.set_text(&identifier);
         }
-        *imp.proposed.borrow_mut() = name;
     }
 
     fn confirm(&self) {
         let imp = self.imp();
-        let identifier = imp.identifier_entry.text().trim().to_owned();
-        let problem = av::name_problem(&imp.name_entry.text()).or_else(|| {
-            (!identifier.is_empty())
-                .then(|| av::identifier_problem(&identifier.replace(' ', "")))
-                .flatten()
-        });
-        if show_problem(&imp.message, problem.as_deref()) {
-            return;
-        }
-        let scope = SCOPES
-            .get(usize::try_from(imp.scope_combo.selected()).unwrap_or(0))
-            .copied()
-            .unwrap_or(GroupScope::Global);
-        let built = actions::create_group(
-            &imp.parent.borrow(),
-            &imp.name_entry.text(),
-            &identifier,
-            scope,
-            imp.security_switch.is_active(),
-            &imp.description_entry.text(),
-        );
+        let built = self.form().changeset(&imp.parent.borrow());
         propose_from(self.upcast_ref(), &imp.message, built, None);
     }
 }
@@ -403,9 +364,9 @@ dialog_type!(
     },
     {
         parent: RefCell<String>,
-        proposed: RefCell<String>,
+        proposed: RefCell<annuaire_views::account_actions::Proposal>,
         source: RefCell<Option<std::sync::Arc<dyn annuaire_core::cache::Source>>>,
-        joiner: RefCell<Option<(annuaire_codecs::Sid, String)>>,
+        joiner: RefCell<Option<annuaire_views::account_actions::Joiner>>,
         allow_join: RefCell<Option<super::AllowJoin>>,
     },
     [
@@ -427,13 +388,23 @@ impl ComputerDialog {
         dialog
     }
 
+    fn form(&self) -> ComputerForm {
+        let imp = self.imp();
+        ComputerForm {
+            name: imp.name_entry.text().to_string(),
+            identifier: imp.identifier_entry.text().to_string(),
+            description: imp.description_entry.text().to_string(),
+            pre_windows_2000: imp.pre_windows_switch.is_active(),
+            joiner: imp.joiner.borrow().clone(),
+        }
+    }
+
     fn name_changed(&self) {
         let imp = self.imp();
-        let proposed = annuaire_core::computers::proposed_identifier(&imp.name_entry.text());
-        if imp.identifier_entry.text() == imp.proposed.borrow().as_str() {
-            imp.identifier_entry.set_text(&proposed);
+        let proposed = self.form().name_changed(&mut imp.proposed.borrow_mut());
+        if let Some(identifier) = proposed {
+            imp.identifier_entry.set_text(&identifier);
         }
-        *imp.proposed.borrow_mut() = proposed;
     }
 
     /// « Change… »: an account or a group chosen by the dialog of the members, its SID read.
@@ -452,17 +423,10 @@ impl ComputerDialog {
                 let (dn, name, weak) = (view.dn.clone(), view.title.clone(), dialog.downgrade());
                 glib::spawn_future_local(async move {
                     let read =
-                        gio::spawn_blocking(move || source.record(&dn, &["objectSid"])).await;
+                        gio::spawn_blocking(move || aa::read_joiner_sid(source.as_ref(), &dn))
+                            .await;
                     let Some(dialog) = weak.upgrade() else { return };
-                    let sid = match read {
-                        Ok(Ok(Some(record))) => record
-                            .entry
-                            .values("objectSid")
-                            .first()
-                            .and_then(|v| annuaire_codecs::Sid::decode(v).ok()),
-                        _ => None,
-                    };
-                    dialog.joiner_chosen(sid, &name);
+                    dialog.joiner_chosen(read.ok().flatten(), &name);
                 });
             }),
         );
@@ -471,36 +435,24 @@ impl ComputerDialog {
 
     fn joiner_chosen(&self, sid: Option<annuaire_codecs::Sid>, name: &str) {
         let imp = self.imp();
-        let Some(sid) = sid else {
-            show_problem(
-                &imp.message,
-                Some(&fill(
-                    &tr("“{nom}” has no security identifier: it cannot be allowed to join."),
-                    &[("nom", name)],
-                )),
-            );
-            return;
-        };
-        show_problem(&imp.message, None);
-        imp.joiner_row.set_subtitle(&glib::markup_escape_text(name));
-        *imp.joiner.borrow_mut() = Some((sid, name.to_owned()));
+        match aa::joiner(sid, name) {
+            Ok(joiner) => {
+                show_problem(&imp.message, None);
+                imp.joiner_row.set_subtitle(&glib::markup_escape_text(name));
+                *imp.joiner.borrow_mut() = Some(joiner);
+            }
+            Err(problem) => {
+                show_problem(&imp.message, Some(&problem));
+            }
+        }
     }
 
     fn confirm(&self) {
         let imp = self.imp();
-        let identifier = imp.identifier_entry.text().trim().to_owned();
-        let problem = av::name_problem(&imp.name_entry.text())
-            .or_else(|| av::computer_identifier_problem(&identifier));
-        if show_problem(&imp.message, problem.as_deref()) {
+        let form = self.form();
+        if show_problem(&imp.message, form.problem().as_deref()) {
             return;
         }
-        let computer = annuaire_core::computers::NewComputer {
-            name: imp.name_entry.text().to_string(),
-            identifier,
-            description: imp.description_entry.text().to_string(),
-            pre_windows_2000: imp.pre_windows_switch.is_active(),
-            joiner: imp.joiner.borrow().as_ref().map(|(sid, _)| *sid),
-        };
         // What the DC accepts as a default password, read first (off the interface thread).
         let Some(context) = writes::context(self) else {
             return;
@@ -509,52 +461,38 @@ impl ComputerDialog {
         let domain = context.profile.domain.clone();
         glib::spawn_future_local(async move {
             let rule =
-                gio::spawn_blocking(move || annuaire_core::computers::read_rule(&connection)).await;
+                gio::spawn_blocking(move || ComputerForm::read_rule(&connection, &domain)).await;
             let Some(dialog) = weak.upgrade() else { return };
             match rule {
-                Ok(Ok(rule)) => dialog.propose_computer(&computer, &rule),
-                Ok(Err(failure)) => {
-                    show_problem(
-                        &dialog.imp().message,
-                        Some(&crate::errors::failure_problem(&failure, &domain).message),
-                    );
+                Ok(Ok(rule)) => dialog.propose_computer(&form, &rule),
+                Ok(Err(problem)) => {
+                    show_problem(&dialog.imp().message, Some(&problem));
                 }
                 Err(_) => {}
             }
         });
     }
 
-    fn propose_computer(
-        &self,
-        computer: &annuaire_core::computers::NewComputer,
-        rule: &annuaire_core::computers::PasswordRule,
-    ) {
+    fn propose_computer(&self, form: &ComputerForm, rule: &annuaire_core::computers::PasswordRule) {
         let imp = self.imp();
-        let joiner = imp.joiner.borrow().clone();
-        let built = annuaire_core::computers::create_computer(&imp.parent.borrow(), computer, rule);
+        // The joiner as it is now, not as it was when the rule was asked.
+        let form = ComputerForm {
+            joiner: imp.joiner.borrow().clone(),
+            ..form.clone()
+        };
+        let built = form.changeset(&imp.parent.borrow(), rule);
         // The ACEs of the joiner on the descriptor the DC gave the account (as the protection
         // of a new OU): a second preview.
         let after: Option<After> =
-            joiner
+            form.joiner
                 .zip(imp.allow_join.borrow().clone())
-                .map(|((sid, _), allow)| -> After {
+                .map(|(joiner, allow)| -> After {
                     Rc::new(move |report: &Report| {
-                        if let Some(op) = report.changeset.operations.first() {
-                            allow(op.dn(), sid);
+                        if let Some(dn) = aa::created_dn(report) {
+                            allow(dn, joiner.sid);
                         }
                     })
                 });
-        if let Ok(changeset) = &built
-            && let Some((_, name)) = &*imp.joiner.borrow()
-        {
-            let mut changeset = changeset.clone();
-            changeset.remarks.push(fill(
-                &tr("“{nom}” will be allowed to join this computer to the domain: its permissions are proposed once the account is created."),
-                &[("nom", name)],
-            ));
-            propose_from(self.upcast_ref(), &imp.message, Ok(changeset), after);
-            return;
-        }
         propose_from(self.upcast_ref(), &imp.message, built, after);
     }
 }
@@ -589,7 +527,12 @@ dialog_type!(
         city_entry: adw::EntryRow,
         description_entry: adw::EntryRow,
     },
-    { parent: RefCell<String>, proposed: RefCell<[String; 2]> },
+    {
+        parent: RefCell<String>,
+        // Values proposed while the user did not change them by hand.
+        proposed_full: RefCell<annuaire_views::account_actions::Proposal>,
+        proposed_display: RefCell<annuaire_views::account_actions::Proposal>,
+    },
     [
         "names_changed" => |d, _| { d.names_changed(); None },
         "full_name_changed" => |d, _| { d.full_name_changed(); None },
@@ -607,42 +550,14 @@ impl ContactDialog {
         dialog
     }
 
-    fn follow(&self, entry: &adw::EntryRow, rank: usize, value: String) {
-        let mut proposed = self.imp().proposed.borrow_mut();
-        if let Some(slot) = proposed.get_mut(rank) {
-            if entry.text() == slot.as_str() {
-                entry.set_text(&value);
-            }
-            *slot = value;
-        }
-    }
-
-    fn names_changed(&self) {
+    fn form(&self) -> ContactForm {
         let imp = self.imp();
-        let full = av::full_name(&imp.given_name_entry.text(), &imp.name_entry.text());
-        self.follow(&imp.full_name_entry, 0, full);
-    }
-
-    fn full_name_changed(&self) {
-        let imp = self.imp();
-        let full = imp.full_name_entry.text().trim().to_owned();
-        self.follow(&imp.display_entry, 1, full);
-    }
-
-    fn confirm(&self) {
-        let imp = self.imp();
-        if show_problem(
-            &imp.message,
-            av::name_problem(&imp.full_name_entry.text()).as_deref(),
-        ) {
-            return;
-        }
         let text = |e: &adw::EntryRow| e.text().to_string();
-        let contact = annuaire_core::computers::NewContact {
-            full_name: text(&imp.full_name_entry),
+        ContactForm {
             given_name: text(&imp.given_name_entry),
             initials: text(&imp.initials_entry),
             surname: text(&imp.name_entry),
+            full_name: text(&imp.full_name_entry),
             display_name: text(&imp.display_entry),
             mail: text(&imp.mail_entry),
             telephone: text(&imp.telephone_entry),
@@ -650,8 +565,33 @@ impl ContactDialog {
             postal_code: text(&imp.postal_code_entry),
             city: text(&imp.city_entry),
             description: text(&imp.description_entry),
-        };
-        let built = annuaire_core::computers::create_contact(&imp.parent.borrow(), &contact);
+        }
+    }
+
+    fn names_changed(&self) {
+        let imp = self.imp();
+        // The borrow ends before the row is set: setting it calls `full_name_changed`.
+        let full = self
+            .form()
+            .names_changed(&mut imp.proposed_full.borrow_mut());
+        if let Some(full) = full {
+            imp.full_name_entry.set_text(&full);
+        }
+    }
+
+    fn full_name_changed(&self) {
+        let imp = self.imp();
+        let display = self
+            .form()
+            .full_name_changed(&mut imp.proposed_display.borrow_mut());
+        if let Some(display) = display {
+            imp.display_entry.set_text(&display);
+        }
+    }
+
+    fn confirm(&self) {
+        let imp = self.imp();
+        let built = self.form().changeset(&imp.parent.borrow());
         propose_from(self.upcast_ref(), &imp.message, built, None);
     }
 }
@@ -685,26 +625,20 @@ impl OuDialog {
 
     fn confirm(&self) {
         let imp = self.imp();
-        if show_problem(
-            &imp.message,
-            av::name_problem(&imp.name_entry.text()).as_deref(),
-        ) {
-            return;
-        }
-        let built = actions::create_ou(
-            &imp.parent.borrow(),
-            &imp.name_entry.text(),
-            &imp.description_entry.text(),
-        );
-        let after: Option<After> = imp
-            .protect_switch
-            .is_active()
+        let form = OuForm {
+            name: imp.name_entry.text().to_string(),
+            description: imp.description_entry.text().to_string(),
+            protect: imp.protect_switch.is_active(),
+        };
+        let built = form.changeset(&imp.parent.borrow());
+        let after: Option<After> = form
+            .protect
             .then(|| imp.protect.borrow().clone())
             .flatten()
             .map(|protect| -> After {
                 Rc::new(move |report: &Report| {
-                    if let Some(op) = report.changeset.operations.first() {
-                        protect(op.dn());
+                    if let Some(dn) = aa::created_dn(report) {
+                        protect(dn);
                     }
                 })
             });
@@ -739,14 +673,12 @@ impl PasswordDialog {
 
     fn confirm(&self) {
         let imp = self.imp();
-        let (password, confirmation) = (
-            imp.password_entry.text().to_string(),
-            imp.confirmation_entry.text().to_string(),
-        );
-        if show_problem(
-            &imp.message,
-            av::password_problem(&password, &confirmation, true).as_deref(),
-        ) {
+        let form = PasswordForm {
+            password: imp.password_entry.text().to_string(),
+            confirmation: imp.confirmation_entry.text().to_string(),
+            change_at_next_logon: imp.change_switch.is_active(),
+        };
+        if show_problem(&imp.message, form.problem().as_deref()) {
             return;
         }
         imp.password_entry.set_text("");
@@ -754,8 +686,12 @@ impl PasswordDialog {
         let Some(object) = imp.object.borrow().clone() else {
             return;
         };
-        let built = actions::reset_password(&object, &password, imp.change_switch.is_active());
-        propose_from(self.upcast_ref(), &imp.message, built, None);
+        propose_from(
+            self.upcast_ref(),
+            &imp.message,
+            form.changeset(&object),
+            None,
+        );
     }
 }
 
@@ -785,56 +721,49 @@ impl RenameDialog {
     pub fn new(object: ReadObject, account: bool) -> Self {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
-        let cn = object.text("cn");
-        imp.name_entry.set_text(&if cn.is_empty() {
-            object.text("name")
-        } else {
-            cn
-        });
-        imp.display_entry.set_text(&object.text("displayName"));
-        imp.identifier_entry
-            .set_text(&object.text("sAMAccountName"));
+        let form = RenameForm::of(&object, account);
+        imp.name_entry.set_text(&form.name);
+        imp.display_entry.set_text(&form.display_name);
+        imp.identifier_entry.set_text(&form.identifier);
         imp.account_group.set_visible(account);
         imp.account.set(account);
         *imp.object.borrow_mut() = Some(object);
         dialog
     }
 
-    fn name_changed(&self) {
+    fn form(&self) -> RenameForm {
         let imp = self.imp();
-        if imp.account.get() {
-            imp.display_entry.set_text(imp.name_entry.text().trim());
+        RenameForm {
+            name: imp.name_entry.text().to_string(),
+            account: imp.account.get(),
+            with_display_name: imp.display_switch.is_active(),
+            display_name: imp.display_entry.text().to_string(),
+            with_identifier: imp.identifier_switch.is_active(),
+            identifier: imp.identifier_entry.text().to_string(),
+        }
+    }
+
+    fn name_changed(&self) {
+        if let Some(display) = self.form().name_changed() {
+            self.imp().display_entry.set_text(&display);
         }
     }
 
     fn confirm(&self) {
         let imp = self.imp();
-        if show_problem(
-            &imp.message,
-            av::name_problem(&imp.name_entry.text()).as_deref(),
-        ) {
-            return;
-        }
-        let account = imp.account.get();
-        let display = (account && imp.display_switch.is_active())
-            .then(|| imp.display_entry.text().to_string());
-        let identifier = (account && imp.identifier_switch.is_active())
-            .then(|| imp.identifier_entry.text().trim().to_owned());
-        if let Some(identifier) = &identifier
-            && show_problem(&imp.message, av::identifier_problem(identifier).as_deref())
-        {
+        let form = self.form();
+        if show_problem(&imp.message, form.problem().as_deref()) {
             return;
         }
         let Some(object) = imp.object.borrow().clone() else {
             return;
         };
-        let built = actions::rename(
-            &object,
-            &imp.name_entry.text(),
-            display.as_deref(),
-            identifier.as_deref(),
+        propose_from(
+            self.upcast_ref(),
+            &imp.message,
+            form.changeset(&object),
+            None,
         );
-        propose_from(self.upcast_ref(), &imp.message, built, None);
     }
 }
 
@@ -862,9 +791,6 @@ dialog_type!(
     ]
 );
 
-/// Destinations shown at most.
-const MOVE_RESULTS: usize = 200;
-
 impl MoveDialog {
     /// Destination searched by its name among the OUs and containers (reading by the source).
     pub fn new(source: Arc<dyn Source>, objects: Vec<ReadObject>) -> Self {
@@ -885,21 +811,7 @@ impl MoveDialog {
         });
         let _ = imp.results.set(results);
         imp.confirm_button.set_sensitive(false);
-        dialog.set_title(&if objects.len() > 1 {
-            fill(
-                &tr("Move {n} object(s)"),
-                &[("n", &objects.len().to_string())],
-            )
-        } else {
-            let first = objects.first();
-            let name = first.map(|o| o.text("name")).unwrap_or_default();
-            let name = if name.is_empty() {
-                first.map(|o| o.dn.clone()).unwrap_or_default()
-            } else {
-                name
-            };
-            fill(&tr("Move “{nom}”"), &[("nom", &name)])
-        });
+        dialog.set_title(&aa::move_title(&objects));
         *imp.source.borrow_mut() = Some(source);
         *imp.objects.borrow_mut() = objects;
         dialog.search("");
@@ -914,28 +826,14 @@ impl MoveDialog {
         let Some(source) = imp.source.borrow().clone() else {
             return;
         };
-        let mut filter = "(objectClass=organizationalUnit)".to_owned();
-        if !text.is_empty() {
-            let start = annuaire_core::search::starts_with("name", text).unwrap_or_default();
-            filter =
-                format!("(&(|(objectClass=organizationalUnit)(objectClass=container)){start})");
-        }
-        let found: Rc<RefCell<Vec<String>>> = Rc::default();
+        let filter = aa::destinations_filter(text);
+        let found: Rc<RefCell<Destinations>> = Rc::default();
         let (into, weak) = (found.clone(), self.downgrade());
         let feed = Feed::start(
             |notifier| source.search_under(filter, None, notifier).flux,
             move |items: Vec<Item>| {
                 let Some(dialog) = weak.upgrade() else { return };
-                let mut found = into.borrow_mut();
-                for item in &items {
-                    if let Item::Object(object) = item
-                        && found.len() < MOVE_RESULTS
-                    {
-                        found.push(object.common().dn.clone());
-                    }
-                }
-                let mut sorted = found.clone();
-                sorted.sort_by_cached_key(|d| av::parent_label(d));
+                let sorted = into.borrow_mut().receive(&items);
                 if let Some(results) = dialog.imp().results.get() {
                     let objects: Vec<glib::Object> = sorted
                         .iter()
@@ -974,7 +872,11 @@ impl MoveDialog {
             .and_then(|r| r.item(u32::try_from(position).unwrap_or(0)))
             .and_downcast::<gtk::StringObject>()
             .map_or(target, |s| s.string().to_string());
-        let built = actions::move_to(&imp.objects.borrow(), &target);
+        let built = match aa::move_to(&imp.objects.borrow(), &target) {
+            aa::Built::Changeset(changeset) => Ok(changeset),
+            aa::Built::Refused(problem) => Err(problem),
+            aa::Built::Nothing | aa::Built::NothingToDo(_) => return,
+        };
         propose_from(self.upcast_ref(), &imp.message, built, None);
     }
 }

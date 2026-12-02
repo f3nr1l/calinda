@@ -25,6 +25,13 @@ Changes, all in `ldap3-sasl.patch` (diff against the published sources):
    now `buf[0] & needed_layer == 0`: a server that does not offer the needed layer fails the
    bind instead of being wrapped anyway. No effect on Active Directory, which offers all three.
 
+3. **macOS** (`Cargo.toml`, in `ldap3-macos.patch`, applied after the first one). The
+   `iov` feature of `cross-krb5` is left out when the target is macOS: with it, a received
+   SASL buffer goes to `gss_unwrap_iov` as a STREAM buffer, which GSS.framework refuses
+   (`gss_unwrap error: Miscellaneous failure (see text) (unknown mech-code 22 …)`, the
+   connection drops at the first answer after the bind). Without it `cross-krb5` calls
+   `gss_unwrap`, at the price of one copy per buffer. Nothing changes on Linux.
+
 Measured on the lab (Samba 4.22, Windows Server 2025): 22 016 entries in pages of 1 000 over a
 sealed connection, identical to python-ldap.
 
@@ -39,7 +46,10 @@ Source: crates.io `libgssapi-0.9.1`. Kept: `src/`, `Cargo.toml`, README. Removed
 `Cargo.lock`, `.cargo_vcs_info.json`, `.gitignore`, `Cargo.toml.orig`, the `[[example]]` and
 `[dev-dependencies]` tables of `Cargo.toml`.
 
-Change, in `libgssapi-session-key.patch` (diff against the published sources):
+Two patches, applied in this order: `libgssapi-session-key.patch` (diff against the published
+sources), then `libgssapi-macos.patch`.
+
+Change of `libgssapi-session-key.patch`:
 `ClientCtx::inquire_sec_context_by_oid`, a safe wrapper of `gss_inquire_sec_context_by_oid`
 (`src/context.rs`, about forty lines in the style of the crate's other calls). SMB signs and
 encrypts with keys derived from the session key of the Kerberos context
@@ -51,3 +61,36 @@ Upstream (2026-10-15): <https://github.com/estokes/libgssapi/pull/40>, written a
 where the method is `SecurityContext::inquire_sec_context_by_oid` (client and server contexts)
 rather than an inherent method of `ClientCtx`. Dropping this copy will therefore also mean
 moving to 0.11 and importing the trait.
+
+Changes of `libgssapi-macos.patch`, for GSS.framework, the Heimdal of macOS that
+`libgssapi-sys` binds there (measured on macOS 27.2 against Windows Server 2025). All of them
+are behind the `apple_gss` configuration flag, which the new `build.rs` sets when the target
+is macOS and `LIBGSSAPI_IMPL` does not force `mit` or `heimdal` (the variable that
+`libgssapi-sys` reads): nothing changes on Linux.
+
+1. **`iov`** (`src/context.rs`). The public headers of GSS.framework declare the IOV types
+   and constants but not the calls, so the generated bindings lack them and the published
+   crate does not compile with the feature. The library exports them as
+   `__ApplePrivate_gss_wrap_iov`, `__ApplePrivate_gss_unwrap_iov` and
+   `__ApplePrivate_gss_wrap_iov_length`: declared by hand under these link names. DCE style
+   works (sealed DCE/RPC, GKDI `GetKey`). These are private symbols of Apple: a risk on a
+   system update, and a refusal in the Mac App Store.
+2. **`store`** (`src/credential.rs`). GSS.framework has no `gss_store_cred`; a credential
+   obtained from a password is already in the cache collection of the session (`API:`), and
+   stays there after `gss_release_cred`. `Cred::store` does nothing there.
+3. **`Cred::acquire_initial`** (`src/credential.rs`), on every platform: a Kerberos credential
+   from a password, with the text of the failure when the status codes do not carry it. On
+   GSS.framework it calls `gss_aapl_initial_cred` (CoreFoundation declared by hand) and returns
+   the description of its `CFError` (`… - Preauthentication failed`, `… - Client (x@REALM)
+   unknown`); `gss_acquire_cred_with_password` only answers `GSS_S_NO_CRED` with a null minor
+   status there, and with no mechanism named it even succeeds on a wrong password (another
+   mechanism takes it). Elsewhere it is `acquire_with_password` and no text.
+4. **`credential::principal_of_realm`** (`src/credential.rs`), on every platform: the principal
+   of a valid Kerberos credential of a realm in the cache collection, for the libraries that
+   do not choose a credential by the realm of the service. GSS.framework always takes the
+   default one (`Server (krbtgt/LAB.TEST@WIN.TEST) unknown while looking up
+   'ldap/dc1.lab.test@LAB.TEST'` with a default ticket of another realm): its credentials
+   are listed with `gss_iter_creds_f`, unless `KRB5CCNAME` names one cache. MIT chooses by
+   itself: `None` there.
+
+Upstream: not proposed yet.

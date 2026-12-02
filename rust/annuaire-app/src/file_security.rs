@@ -23,21 +23,18 @@
 //! permissions, and said missing otherwise (the tab stays usable).
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use annuaire_codecs::Sid;
-use annuaire_codecs::sd::{Ace, SecurityDescriptor};
+use annuaire_codecs::sd::Ace;
 use annuaire_core::cache::Source;
-use annuaire_core::changes::{Changeset, Operation, Report};
-use annuaire_core::ntfs;
+use annuaire_core::changes::Report;
 use annuaire_core::propagation;
-use annuaire_core::security::SidName;
 use annuaire_core::source::Item;
-use annuaire_core::sysvol::{self, INFO_OGD, INFO_SACL};
+use annuaire_core::sysvol::Protection;
 use gtk::{gio, glib};
 
 use crate::delegation::{MAX_RESULTS, candidate_row, object_sid};
@@ -45,10 +42,10 @@ use crate::errors;
 use crate::feed::Feed;
 use crate::folders::{ShareFiles, file_problem};
 use crate::gpo_dialogs::count_text;
-use crate::i18n::{fill, tr, tr_n};
+use crate::i18n::tr;
+use crate::ntfs_editor::{self as ne, AceForm, AuditKind, Editor, EntryRow};
 use crate::scope::TemplateScope;
 use crate::security_views as sv;
-use crate::share_views::{self as shv, FileLevel, Names};
 use crate::sheet_views::{self as sheet, ElementView};
 use crate::writes::{self, Options};
 
@@ -56,64 +53,6 @@ fn empty(list: &gtk::ListBox) {
     while let Some(child) = list.row_at_index(0) {
         list.remove(&child);
     }
-}
-
-/// NTSTATUS of a SACL the account may not read (J8.7).
-const PRIVILEGE_NOT_HELD: u32 = 0xC000_0061;
-const ACCESS_DENIED: u32 = 0xC000_0022;
-
-/// The bits of the control that go with the SACL.
-const SACL_BITS: u16 = annuaire_codecs::sd::SE_SACL_PRESENT
-    | annuaire_codecs::sd::SE_SACL_PROTECTED
-    | annuaire_codecs::sd::SE_SACL_AUTO_INHERITED
-    | annuaire_codecs::sd::SE_SACL_AUTO_INHERIT_REQ;
-
-/// Why the auditing entries are not shown: the privilege the server asks.
-fn audit_refusal(status: Option<u32>) -> String {
-    match status {
-        Some(PRIVILEGE_NOT_HELD) => tr(
-            "The auditing entries cannot be read: the account does not hold the “Manage auditing and security log” privilege (SeSecurityPrivilege) on the server. The permissions and the owner can still be changed.",
-        ),
-        Some(code) => fill(
-            &tr(
-                "The server refuses the auditing entries to this account (0x{statut:08X}). The permissions and the owner can still be changed.",
-            ),
-            &[("statut:08X", &format!("{code:08X}"))],
-        ),
-        None => tr("The server did not give the auditing entries."),
-    }
-}
-
-/// The ancestors of `path`, the parent first, up to the root of the share (« »).
-fn ancestors(path: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut current = path.to_owned();
-    while !current.is_empty() {
-        current = sysvol::parent(&current).to_owned();
-        out.push(current.clone());
-    }
-    out
-}
-
-/// What is read for the tab: the element, its ancestors (`None` where unreadable), the names.
-struct Reading {
-    bytes: Vec<u8>,
-    descriptor: SecurityDescriptor,
-    ancestors: Vec<Option<SecurityDescriptor>>,
-    names: Names,
-    /// Why the SACL could not be read (NTSTATUS), if it could not (J8.7).
-    audit_refused: Option<u32>,
-}
-
-/// The SIDs of a descriptor: owner, group, ACEs.
-fn sids_of(d: &SecurityDescriptor) -> Vec<Sid> {
-    d.owner
-        .iter()
-        .chain(d.group.iter())
-        .copied()
-        .chain(ntfs::dacl_of(d).iter().filter_map(Ace::sid))
-        .chain(ntfs::sacl_of(d).iter().filter_map(Ace::sid))
-        .collect()
 }
 
 // --- The « Security » tab -----------------------------------------------------------------------
@@ -186,23 +125,11 @@ mod imp {
         pub path: RefCell<String>,
         pub folder: Cell<bool>,
         pub read_only: Cell<bool>,
-        /// The descriptor read, as read (the « before ») and decoded.
-        pub before: RefCell<Option<(Vec<u8>, SecurityDescriptor)>>,
-        pub ancestors: RefCell<Vec<Option<SecurityDescriptor>>>,
-        pub explicit: RefCell<Vec<Ace>>,
-        pub inherited: RefCell<Vec<Ace>>,
-        pub protected: Cell<bool>,
-        /// The SACL read (J8.7): false when the account may not read it.
-        pub audit: Cell<bool>,
-        pub audit_explicit: RefCell<Vec<Ace>>,
-        pub audit_inherited: RefCell<Vec<Ace>>,
-        pub audit_protected: Cell<bool>,
-        pub names: RefCell<Names>,
+        /// The draft of the tab (`ntfs_editor`): what was read, the entries, their
+        /// inheritance, the owner; `None` until the element is read.
+        pub editor: RefCell<Option<Editor>>,
         pub search: RefCell<Option<Rc<Feed>>>,
         pub received: RefCell<Vec<(ElementView, Option<Sid>)>>,
-        pub after: RefCell<Option<SecurityDescriptor>>,
-        /// The owner chosen (« Change »), if it is not the one read.
-        pub owner: Cell<Option<Sid>>,
         /// The confirmation of a propagation, while it is shown.
         pub confirmation: RefCell<Option<(adw::AlertDialog, usize)>>,
     }
@@ -345,113 +272,64 @@ impl FileSecurityDialog {
         self.imp().path.borrow().clone()
     }
 
-    fn unc(&self) -> String {
-        self.files().unc(&self.path())
+    /// `work` on the draft, once the element is read. The draft is borrowed for the time of
+    /// `work`: no widget is touched from it.
+    fn with_editor<T>(&self, work: impl FnOnce(&mut Editor) -> T) -> Option<T> {
+        self.imp().editor.borrow_mut().as_mut().map(work)
     }
 
     /// The element and its ancestors in one batch, then the names of the SIDs.
     fn load(&self) {
         let path = self.path();
-        let mut paths = vec![path.clone()];
-        paths.extend(ancestors(&path));
         let files = self.files().clone();
         let server = files.server.clone();
-        let protection =
-            annuaire_core::sysvol::Protection::of_profile(self.source().profile().smb2_signing);
+        let protection = Protection::of_profile(self.source().profile().smb2_signing);
         let connection = self.imp().connection.borrow().clone();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            // With the SACL first (J8.7); an account without SeSecurityPrivilege is refused it,
-            // and reads the rest again without it.
-            let read = files
-                .run(move |s| {
-                    let with = s.descriptors(&paths, INFO_OGD | INFO_SACL)?;
-                    match with.first() {
-                        Some(Err(status))
-                            if *status == PRIVILEGE_NOT_HELD || *status == ACCESS_DENIED =>
-                        {
-                            Ok((s.descriptors(&paths, INFO_OGD)?, Some(*status)))
-                        }
-                        _ => Ok((with, None)),
-                    }
-                })
-                .await;
+            let target = path.clone();
+            let read = files.run(move |s| ne::fetch(s, &target)).await;
             let Some(dialog) = weak.upgrade() else { return };
-            let (reads, audit_refused) = match read {
-                Ok(r) => r,
-                Err(error) => return dialog.failed(&file_problem(&error, &server)),
+            let decoded = match read {
+                Ok(fetched) => fetched.decode(&path),
+                Err(error) => Err(ne::Unreadable::Server(error)),
             };
-            let mut reads = reads.into_iter();
-            let bytes = match reads.next() {
-                Some(Ok(bytes)) => bytes,
-                Some(Err(status)) => {
-                    let error = sysvol::SysvolError::status(status, &dialog.path());
-                    return dialog.failed(&file_problem(&error, &server));
-                }
-                None => return,
+            let descriptors = match decoded {
+                Ok(Some(descriptors)) => descriptors,
+                Ok(None) => return,
+                Err(error) => return dialog.failed(&error),
             };
-            let Ok(mut descriptor) = SecurityDescriptor::decode(&bytes) else {
-                return dialog.failed(&errors::Problem {
-                    message: tr("Unreadable permissions"),
-                    detail: String::new(),
-                    ticket: false,
-                    kerberos: false,
-                });
-            };
-            // Read with its SACL: said so, even without auditing entries (the « before » of
-            // an undo that puts back an empty SACL).
-            let bytes = if audit_refused.is_none() {
-                ntfs::mark_sacl_read(&mut descriptor);
-                descriptor.encode().unwrap_or(bytes)
-            } else {
-                bytes
-            };
-            let ancestors: Vec<Option<SecurityDescriptor>> = reads
-                .map(|r| r.ok().and_then(|b| SecurityDescriptor::decode(&b).ok()))
-                .collect();
-            let sids: HashSet<Sid> = sids_of(&descriptor)
-                .into_iter()
-                .chain(ancestors.iter().flatten().flat_map(sids_of))
-                .collect();
+            let sids = descriptors.sids();
             let named =
-                gio::spawn_blocking(move || name_all(connection, &server, sids, protection))
+                gio::spawn_blocking(move || ne::name_all(connection, &server, sids, protection))
                     .await
                     .unwrap_or_default();
-            dialog.loaded(Reading {
-                bytes,
-                descriptor,
-                ancestors,
-                names: named,
-                audit_refused,
-            });
+            dialog.loaded(descriptors.named(named));
         });
     }
 
-    fn failed(&self, problem: &errors::Problem) {
+    fn failed(&self, error: &ne::Unreadable) {
         let imp = self.imp();
-        imp.error.set_title(&tr("Permissions cannot be read"));
+        let (title, description) = error.page(&self.files().server);
+        imp.error.set_title(&title);
         imp.error
-            .set_description(Some(&glib::markup_escape_text(&format!(
-                "{}\n\n{}",
-                problem.message, problem.detail
-            ))));
+            .set_description(Some(&glib::markup_escape_text(&description)));
         imp.state.set_visible_child_name("erreur");
     }
 
-    fn loaded(&self, reading: Reading) {
+    fn loaded(&self, reading: ne::Reading) {
         let imp = self.imp();
-        *imp.explicit.borrow_mut() = ntfs::explicit_aces(&reading.descriptor);
-        *imp.inherited.borrow_mut() = ntfs::inherited_of(&reading.descriptor);
-        imp.protected.set(ntfs::is_protected(&reading.descriptor));
-        let audit = reading.audit_refused.is_none() && ntfs::has_sacl(&reading.descriptor);
-        imp.audit.set(audit);
-        *imp.audit_explicit.borrow_mut() = ntfs::explicit_sacl(&reading.descriptor);
-        *imp.audit_inherited.borrow_mut() = ntfs::inherited_sacl(&reading.descriptor);
-        imp.audit_protected
-            .set(ntfs::is_sacl_protected(&reading.descriptor));
-        if !audit {
-            imp.audit_unavailable
-                .set_label(&audit_refusal(reading.audit_refused));
+        let files = self.files();
+        let editor = Editor::new(
+            &files.server,
+            &files.share,
+            &self.path(),
+            imp.folder.get(),
+            reading,
+        );
+        let audit = editor.has_audit();
+        if let Some(notice) = editor.audit_notice() {
+            imp.audit_unavailable.set_label(&notice);
         }
         imp.audit_unavailable.set_visible(!audit);
         imp.audit_inheritance_row.set_visible(audit);
@@ -459,29 +337,17 @@ impl FileSecurityDialog {
         imp.kind_row.set_visible(audit);
         imp.audit_replace_switch
             .set_visible(audit && imp.folder.get());
-        *imp.ancestors.borrow_mut() = reading.ancestors;
-        *imp.names.borrow_mut() = reading.names;
-        *imp.before.borrow_mut() = Some((reading.bytes, reading.descriptor));
+        *imp.editor.borrow_mut() = Some(editor);
         imp.state.set_visible_child_name("contenu");
         self.show();
     }
 
-    /// The owner the element will have: the one chosen, or the one read.
-    fn owner(&self) -> Option<Sid> {
-        let imp = self.imp();
-        imp.owner
-            .get()
-            .or_else(|| imp.before.borrow().as_ref().and_then(|(_, d)| d.owner))
-    }
-
     fn show_owner(&self) {
-        let imp = self.imp();
-        let names = imp.names.borrow().clone();
-        let text = self.owner().map_or_else(
-            || tr("(unknown)"),
-            |o| format!("{} ({o})", sv::sid_name(&o, Some(&names))),
-        );
-        imp.owner_row.set_subtitle(&glib::markup_escape_text(&text));
+        if let Some(text) = self.with_editor(|e| e.owner_text()) {
+            self.imp()
+                .owner_row
+                .set_subtitle(&glib::markup_escape_text(&text));
+        }
     }
 
     /// « Change » next to the owner: myself, the Administrators group, or an account or group
@@ -501,52 +367,9 @@ impl FileSecurityDialog {
     }
 
     fn set_owner(&self, sid: Sid, name: Option<String>) {
-        let imp = self.imp();
-        if let Some(name) = name {
-            imp.names.borrow_mut().insert(
-                sid,
-                SidName {
-                    sid,
-                    name,
-                    dn: String::new(),
-                    classes: Vec::new(),
-                },
-            );
-        }
-        let read = imp.before.borrow().as_ref().and_then(|(_, d)| d.owner);
-        imp.owner.set((read != Some(sid)).then_some(sid));
+        self.with_editor(|e| e.set_owner(sid, name.as_deref()));
         self.show_owner();
         self.changed();
-    }
-
-    /// Where an inherited entry comes from: the UNC of the nearest ancestor read that holds
-    /// it explicitly.
-    fn source_of(&self, ace: &Ace) -> Option<String> {
-        let imp = self.imp();
-        let paths = ancestors(&self.path());
-        // Only the ancestors read in a row from the parent count.
-        let read: Vec<SecurityDescriptor> = imp
-            .ancestors
-            .borrow()
-            .iter()
-            .map_while(Clone::clone)
-            .collect();
-        let index = ntfs::inheritance_source(ace, &read)?;
-        paths.get(index).map(|p| self.files().unc(p))
-    }
-
-    /// Where an inherited auditing entry comes from.
-    fn audit_source_of(&self, ace: &Ace) -> Option<String> {
-        let imp = self.imp();
-        let paths = ancestors(&self.path());
-        let read: Vec<SecurityDescriptor> = imp
-            .ancestors
-            .borrow()
-            .iter()
-            .map_while(Clone::clone)
-            .collect();
-        let index = ntfs::audit_source(ace, &read)?;
-        paths.get(index).map(|p| self.files().unc(p))
     }
 
     /// The auditing entries (J8.7): explicit ones with « Edit » and « Remove », then the
@@ -554,290 +377,156 @@ impl FileSecurityDialog {
     fn show_audit(&self) {
         let imp = self.imp();
         empty(&imp.audit_list);
-        if !imp.audit.get() {
+        let shown = self.with_editor(|e| {
+            e.has_audit()
+                .then(|| (e.audit_entries(), e.audit_inheritance()))
+        });
+        let Some(Some((rows, (inheritance, button)))) = shown else {
             return;
+        };
+        for entry in &rows {
+            imp.audit_list.append(&self.row(entry, true));
         }
-        let folder = imp.folder.get();
-        let names = imp.names.borrow().clone();
-        let explicit = ntfs::canonical(&imp.audit_explicit.borrow());
-        *imp.audit_explicit.borrow_mut() = explicit.clone();
-        let inherited = imp.audit_inherited.borrow().clone();
-        let read_only = imp.read_only.get();
-        for (index, ace) in explicit.iter().enumerate() {
-            let row = self.audit_row(ace, folder, &names, None);
-            if !read_only {
-                type Handler = fn(&FileSecurityDialog, usize);
-                let actions: [(&str, String, Handler); 2] = [
-                    ("document-edit-symbolic", tr("Edit"), Self::edit_audit),
-                    ("list-remove-symbolic", tr("Remove"), Self::remove_audit),
-                ];
-                let who = ace
-                    .sid()
-                    .map_or_else(|| tr("(unknown)"), |s| sv::sid_name(&s, Some(&names)));
-                for (icon, text, handler) in actions {
-                    let button = gtk::Button::builder()
-                        .icon_name(icon)
-                        .valign(gtk::Align::Center)
-                        .tooltip_text(text.as_str())
-                        .build();
-                    button.add_css_class("flat");
-                    button.update_property(&[gtk::accessible::Property::Label(&fill(
-                        &tr("{action}: auditing of {principal}"),
-                        &[("action", &text), ("principal", &who)],
-                    ))]);
-                    let weak = self.downgrade();
-                    button.connect_clicked(move |_| {
-                        if let Some(dialog) = weak.upgrade() {
-                            handler(&dialog, index);
-                        }
-                    });
-                    row.add_suffix(&button);
-                }
-            }
-            imp.audit_list.append(&row);
-        }
-        for ace in &inherited {
-            let source = self.audit_source_of(ace);
-            imp.audit_list
-                .append(&self.audit_row(ace, folder, &names, Some(source)));
-        }
-        let none = explicit.is_empty() && inherited.is_empty();
+        let none = rows.is_empty();
         imp.audit_list.set_visible(!none);
         imp.audit_none.set_visible(none);
-        let protected = imp.audit_protected.get();
-        imp.audit_inheritance_row
-            .set_subtitle(&shv::inheritance_text(protected, self.path().is_empty()));
-        imp.audit_inheritance_button.set_label(&if protected {
-            tr("Enable Inheritance")
-        } else {
-            tr("Disable Inheritance…")
-        });
-    }
-
-    fn audit_row(
-        &self,
-        ace: &Ace,
-        folder: bool,
-        names: &Names,
-        source: Option<Option<String>>,
-    ) -> adw::ActionRow {
-        let who = ace
-            .sid()
-            .map_or_else(|| tr("(unknown)"), |s| sv::sid_name(&s, Some(names)));
-        let from = source.flatten();
-        let subtitle = shv::audit_entry_subtitle(ace, folder, from.as_deref());
-        let row = adw::ActionRow::builder()
-            .title(glib::markup_escape_text(&who).as_str())
-            .subtitle(glib::markup_escape_text(&subtitle).as_str())
-            .subtitle_lines(0)
-            .build();
-        let icon = gtk::Image::from_icon_name("system-search-symbolic");
-        icon.update_property(&[gtk::accessible::Property::Label(&shv::audit_type_text(
-            ace.flags,
-        ))]);
-        row.add_prefix(&icon);
-        row
+        imp.audit_inheritance_row.set_subtitle(&inheritance);
+        imp.audit_inheritance_button.set_label(&button);
     }
 
     fn show(&self) {
         let imp = self.imp();
         self.show_audit();
         empty(&imp.entries_list);
-        let folder = imp.folder.get();
-        let names = imp.names.borrow().clone();
         self.show_owner();
-        let explicit = ntfs::canonical(&imp.explicit.borrow());
-        *imp.explicit.borrow_mut() = explicit.clone();
-        let inherited = imp.inherited.borrow().clone();
-        let read_only = imp.read_only.get();
-        for (index, ace) in explicit.iter().enumerate() {
-            let row = self.entry_row(ace, folder, &names, None);
-            if !read_only {
-                type Handler = fn(&FileSecurityDialog, usize);
-                let actions: [(&str, String, Handler); 2] = [
-                    ("document-edit-symbolic", tr("Edit"), Self::edit),
-                    ("list-remove-symbolic", tr("Remove"), Self::remove),
-                ];
-                let who = ace
-                    .sid()
-                    .map_or_else(|| tr("(unknown)"), |s| sv::sid_name(&s, Some(&names)));
-                for (icon, text, handler) in actions {
-                    let button = gtk::Button::builder()
-                        .icon_name(icon)
-                        .valign(gtk::Align::Center)
-                        .tooltip_text(text.as_str())
-                        .build();
-                    button.add_css_class("flat");
-                    button.update_property(&[gtk::accessible::Property::Label(&format!(
-                        "{text} : {who}"
-                    ))]);
-                    let weak = self.downgrade();
-                    button.connect_clicked(move |_| {
-                        if let Some(dialog) = weak.upgrade() {
-                            handler(&dialog, index);
-                        }
-                    });
-                    row.add_suffix(&button);
-                }
-            }
-            imp.entries_list.append(&row);
+        let Some((rows, (inheritance, button))) =
+            self.with_editor(|e| (e.entries(), e.inheritance()))
+        else {
+            return;
+        };
+        for entry in &rows {
+            imp.entries_list.append(&self.row(entry, false));
         }
-        for ace in &inherited {
-            let source = self.source_of(ace);
-            let row = self.entry_row(ace, folder, &names, Some(source));
-            imp.entries_list.append(&row);
-        }
-        imp.entries_list
-            .set_visible(!explicit.is_empty() || !inherited.is_empty());
-        let protected = imp.protected.get();
-        imp.inheritance_row
-            .set_subtitle(&shv::inheritance_text(protected, self.path().is_empty()));
-        imp.inheritance_button.set_label(&if protected {
-            tr("Enable Inheritance")
-        } else {
-            tr("Disable Inheritance…")
-        });
+        imp.entries_list.set_visible(!rows.is_empty());
+        imp.inheritance_row.set_subtitle(&inheritance);
+        imp.inheritance_button.set_label(&button);
         self.changed();
     }
 
-    fn entry_row(
-        &self,
-        ace: &Ace,
-        folder: bool,
-        names: &Names,
-        source: Option<Option<String>>,
-    ) -> adw::ActionRow {
-        let who = ace
-            .sid()
-            .map_or_else(|| tr("(unknown)"), |s| sv::sid_name(&s, Some(names)));
-        let from = source.flatten();
-        let subtitle = shv::file_entry_subtitle(ace, folder, from.as_deref());
+    /// The row of a permission or of an auditing entry; an explicit one has its « Edit » and
+    /// « Remove », unless the profile is read-only.
+    fn row(&self, entry: &EntryRow, audit: bool) -> adw::ActionRow {
         let row = adw::ActionRow::builder()
-            .title(glib::markup_escape_text(&who).as_str())
-            .subtitle(glib::markup_escape_text(&subtitle).as_str())
+            .title(glib::markup_escape_text(&entry.who).as_str())
+            .subtitle(glib::markup_escape_text(&entry.subtitle).as_str())
             .subtitle_lines(0)
             .build();
-        let icon = gtk::Image::from_icon_name(if ace.is_deny() {
+        let icon = gtk::Image::from_icon_name(if audit {
+            "system-search-symbolic"
+        } else if entry.deny {
             "action-unavailable-symbolic"
         } else {
             "object-select-symbolic"
         });
-        icon.update_property(&[gtk::accessible::Property::Label(&if ace.is_deny() {
-            tr("Deny")
-        } else {
-            tr("Allow")
-        })]);
+        icon.update_property(&[gtk::accessible::Property::Label(&entry.mark)]);
         row.add_prefix(&icon);
+        let Some(index) = entry.explicit.filter(|_| !self.imp().read_only.get()) else {
+            return row;
+        };
+        type Handler = fn(&FileSecurityDialog, usize);
+        let (edit, remove): (Handler, Handler) = if audit {
+            (Self::edit_audit, Self::remove_audit)
+        } else {
+            (Self::edit, Self::remove)
+        };
+        let actions: [(&str, String, Handler); 2] = [
+            ("document-edit-symbolic", tr("Edit"), edit),
+            ("list-remove-symbolic", tr("Remove"), remove),
+        ];
+        for (icon, text, handler) in actions {
+            let button = gtk::Button::builder()
+                .icon_name(icon)
+                .valign(gtk::Align::Center)
+                .tooltip_text(text.as_str())
+                .build();
+            button.add_css_class("flat");
+            button.update_property(&[gtk::accessible::Property::Label(&ne::action_label(
+                &text, &entry.who, audit,
+            ))]);
+            let weak = self.downgrade();
+            button.connect_clicked(move |_| {
+                if let Some(dialog) = weak.upgrade() {
+                    handler(&dialog, index);
+                }
+            });
+            row.add_suffix(&button);
+        }
         row
     }
 
-    /// The descriptor the choices give, or why there is nothing to write.
-    fn compose(&self) -> Option<SecurityDescriptor> {
+    /// The switches of the propagation, given to the draft.
+    fn sync(&self) {
         let imp = self.imp();
-        let before = imp.before.borrow();
-        let (_, origin) = before.as_ref()?;
-        let mut composed = ntfs::composed(
-            origin,
-            &imp.explicit.borrow(),
-            &imp.inherited.borrow(),
-            imp.protected.get(),
+        let (replace, owner, audit) = (
+            imp.replace_switch.is_active(),
+            imp.owner_replace_switch.is_active(),
+            imp.audit_replace_switch.is_active(),
         );
-        if let Some(owner) = imp.owner.get() {
-            composed.owner = Some(owner);
-        }
-        // The SACL as read, unless its entries or their inheritance changed (J8.7): then as
-        // `SetSecurityInfo` writes it.
-        composed.sacl = origin.sacl.clone();
-        composed.control |= origin.control & SACL_BITS;
-        if imp.audit.get() {
-            let audit = ntfs::with_sacl(
-                origin,
-                &imp.audit_explicit.borrow(),
-                &imp.audit_inherited.borrow(),
-                imp.audit_protected.get(),
-            );
-            if !ntfs::same_audit(&audit, origin) {
-                composed.sacl = audit.sacl;
-                composed.control = (composed.control & !SACL_BITS) | (audit.control & SACL_BITS);
-            }
-        }
-        Some(composed)
+        self.with_editor(|e| {
+            e.set_replace(replace);
+            e.set_replace_owner(owner);
+            e.set_replace_audit(audit);
+        });
     }
 
     fn changed(&self) {
         let imp = self.imp();
-        let after = self.compose();
-        let unchanged = match (&after, imp.before.borrow().as_ref()) {
-            (Some(a), Some((_, b))) => {
-                ntfs::same_permissions(a, b) && a.owner == b.owner && ntfs::same_audit(a, b)
-            }
-            _ => true,
+        self.sync();
+        let Some(status) = self.with_editor(Editor::refresh) else {
+            return;
         };
-        let replace = imp.folder.get()
-            && (imp.replace_switch.is_active()
-                || imp.owner_replace_switch.is_active()
-                || (imp.audit.get() && imp.audit_replace_switch.is_active()));
-        let error = if after.is_none() {
-            tr("These permissions cannot be encoded.")
-        } else if unchanged && !replace {
-            tr("Nothing has changed.")
-        } else {
-            String::new()
-        };
-        imp.nobody_label
-            .set_visible(after.as_ref().is_some_and(|a| ntfs::dacl_of(a).is_empty()));
-        imp.problems.set_label(&error);
-        imp.problems_group
-            .set_visible(!error.is_empty() && error != tr("Nothing has changed."));
-        imp.continue_button.set_sensitive(error.is_empty());
-        *imp.after.borrow_mut() = after;
+        imp.nobody_label.set_visible(status.nobody);
+        imp.problems.set_label(&status.error);
+        imp.problems_group.set_visible(status.problems_visible);
+        imp.continue_button.set_sensitive(status.can_continue);
     }
 
     // --- Edits -------------------------------------------------------------------------------
 
-    fn name_of(&self, sid: &Sid) -> String {
-        sv::sid_name(sid, Some(&self.imp().names.borrow()))
-    }
-
     fn edit(&self, index: usize) {
-        let Some(ace) = self.imp().explicit.borrow().get(index).cloned() else {
-            return;
-        };
-        let Some(sid) = ace.sid() else { return };
-        let weak = self.downgrade();
-        FileAceDialog::new(
-            &self.name_of(&sid),
-            ace,
-            self.imp().folder.get(),
-            false,
-            Box::new(move |new| {
-                if let Some(dialog) = weak.upgrade() {
-                    if let Some(slot) = dialog.imp().explicit.borrow_mut().get_mut(index) {
-                        *slot = new;
-                    }
-                    dialog.show();
-                }
-            }),
-        )
-        .present(Some(self));
+        self.edit_entry(index, false);
     }
 
     fn edit_audit(&self, index: usize) {
-        let Some(ace) = self.imp().audit_explicit.borrow().get(index).cloned() else {
-            return;
-        };
-        let Some(sid) = ace.sid() else { return };
+        self.edit_entry(index, true);
+    }
+
+    fn edit_entry(&self, index: usize, audit: bool) {
+        let found = self
+            .with_editor(|e| {
+                if audit {
+                    e.audit_entry(index)
+                } else {
+                    e.entry(index)
+                }
+            })
+            .flatten();
+        let Some((name, ace)) = found else { return };
         let weak = self.downgrade();
         FileAceDialog::new(
-            &self.name_of(&sid),
+            &name,
             ace,
             self.imp().folder.get(),
-            true,
+            audit,
             Box::new(move |new| {
                 if let Some(dialog) = weak.upgrade() {
-                    if let Some(slot) = dialog.imp().audit_explicit.borrow_mut().get_mut(index) {
-                        *slot = new;
-                    }
+                    dialog.with_editor(|e| {
+                        if audit {
+                            e.replace_audit_entry(index, new);
+                        } else {
+                            e.replace_entry(index, new);
+                        }
+                    });
                     dialog.show();
                 }
             }),
@@ -846,125 +535,66 @@ impl FileSecurityDialog {
     }
 
     fn remove_audit(&self, index: usize) {
-        let imp = self.imp();
-        if index < imp.audit_explicit.borrow().len() {
-            imp.audit_explicit.borrow_mut().remove(index);
-        }
+        self.with_editor(|e| e.remove_audit_entry(index));
         self.show();
+    }
+
+    fn remove(&self, index: usize) {
+        self.with_editor(|e| e.remove_entry(index));
+        self.show();
+    }
+
+    /// The entry dialog of an entry offered for a principal added: what it answers joins the
+    /// draft.
+    fn offer(&self, name: &str, ace: Ace, audit: bool) {
+        let weak = self.downgrade();
+        FileAceDialog::new(
+            name,
+            ace,
+            self.imp().folder.get(),
+            audit,
+            Box::new(move |new| {
+                if let Some(dialog) = weak.upgrade() {
+                    dialog.with_editor(|e| {
+                        if audit {
+                            e.add_audit(new);
+                        } else {
+                            e.add(new);
+                        }
+                    });
+                    dialog.show();
+                }
+            }),
+        )
+        .present(Some(self));
     }
 
     /// An auditing entry for a principal added (J8.7): success, with the rights and the
     /// scope Windows offers for a permission.
     fn add_audit(&self, sid: Sid) {
-        let folder = self.imp().folder.get();
-        let Some(mut ace) = shv::new_entry(&sid, folder) else {
-            return;
-        };
-        ace.ace_type = annuaire_codecs::sd::SYSTEM_AUDIT;
-        ace.flags |= annuaire_codecs::sd::SUCCESSFUL_ACCESS_ACE;
-        let weak = self.downgrade();
-        FileAceDialog::new(
-            &self.name_of(&sid),
-            ace,
-            folder,
-            true,
-            Box::new(move |new| {
-                if let Some(dialog) = weak.upgrade() {
-                    // A principal already listed with the same flags: one entry (J8.8).
-                    ntfs::merge_into(&mut dialog.imp().audit_explicit.borrow_mut(), new);
-                    dialog.show();
-                }
-            }),
-        )
-        .present(Some(self));
-    }
-
-    /// Disables the inheritance of the auditing entries (convert or remove), or turns it on.
-    fn audit_inheritance(&self) {
-        let imp = self.imp();
-        if imp.audit_protected.get() {
-            let Some(origin) = self.compose() else { return };
-            let parent = imp.ancestors.borrow().first().cloned().flatten();
-            let on = ntfs::sacl_with_inheritance(
-                &origin,
-                parent.as_ref().filter(|_| !self.path().is_empty()),
-                imp.folder.get(),
-            );
-            *imp.audit_inherited.borrow_mut() = ntfs::inherited_sacl(&on);
-            imp.audit_protected.set(false);
-            self.show();
-            return;
+        let offered = self
+            .with_editor(|e| e.offered_audit(&sid).map(|a| (e.name_of(&sid), a)))
+            .flatten();
+        if let Some((name, ace)) = offered {
+            self.offer(&name, ace, true);
         }
-        let alert = adw::AlertDialog::new(
-            Some(&tr("Disable Inheritance")),
-            Some(&tr(
-                "What should become of the auditing entries inherited from the parent folder?",
-            )),
-        );
-        alert.add_response("annuler", &tr("Cancel"));
-        alert.add_response("supprimer", &tr("Remove All Inherited Entries"));
-        alert.add_response("convertir", &tr("Convert into Explicit Entries"));
-        alert.set_response_appearance("supprimer", adw::ResponseAppearance::Destructive);
-        alert.set_default_response(Some("convertir"));
-        alert.set_close_response("annuler");
-        let weak = self.downgrade();
-        alert.connect_response(None, move |_, response| {
-            if let Some(dialog) = weak.upgrade() {
-                match response {
-                    "convertir" => dialog.disable_audit_inheritance(true),
-                    "supprimer" => dialog.disable_audit_inheritance(false),
-                    _ => {}
-                }
-            }
-        });
-        alert.present(Some(self));
-    }
-
-    fn disable_audit_inheritance(&self, convert: bool) {
-        let imp = self.imp();
-        let Some(origin) = self.compose() else { return };
-        let off = ntfs::sacl_without_inheritance(&origin, convert);
-        *imp.audit_explicit.borrow_mut() = ntfs::explicit_sacl(&off);
-        imp.audit_inherited.borrow_mut().clear();
-        imp.audit_protected.set(true);
-        self.show();
-    }
-
-    fn remove(&self, index: usize) {
-        let imp = self.imp();
-        if index < imp.explicit.borrow().len() {
-            imp.explicit.borrow_mut().remove(index);
-        }
-        self.show();
     }
 
     /// A principal added: its entry, as Windows offers it, in the entry dialog; an auditing
     /// entry if « Kind of entry » says so.
     fn add(&self, sid: Sid) {
-        if self.imp().audit.get() && self.imp().kind_row.selected() == 1 {
+        let audit = self.imp().kind_row.selected() == 1
+            && self.with_editor(|e| e.has_audit()) == Some(true);
+        if audit {
             self.add_audit(sid);
             return;
         }
-        let folder = self.imp().folder.get();
-        let Some(ace) = shv::new_entry(&sid, folder) else {
-            return;
-        };
-        let weak = self.downgrade();
-        FileAceDialog::new(
-            &self.name_of(&sid),
-            ace,
-            folder,
-            false,
-            Box::new(move |new| {
-                if let Some(dialog) = weak.upgrade() {
-                    // A principal already listed with the same flags: one entry, its rights
-                    // joined, as Windows does (J8.8).
-                    ntfs::merge_into(&mut dialog.imp().explicit.borrow_mut(), new);
-                    dialog.show();
-                }
-            }),
-        )
-        .present(Some(self));
+        let offered = self
+            .with_editor(|e| e.offered(&sid).map(|a| (e.name_of(&sid), a)))
+            .flatten();
+        if let Some((name, ace)) = offered {
+            self.offer(&name, ace, false);
+        }
     }
 
     fn add_well_known(&self, text: &str) {
@@ -975,16 +605,37 @@ impl FileSecurityDialog {
 
     /// Disables inheritance (Windows' two choices), or turns it on again.
     fn inheritance(&self) {
-        let imp = self.imp();
-        if imp.protected.get() {
-            self.enable_inheritance();
-            return;
+        self.toggle_inheritance(false);
+    }
+
+    /// Disables the inheritance of the auditing entries (convert or remove), or turns it on.
+    fn audit_inheritance(&self) {
+        self.toggle_inheritance(true);
+    }
+
+    fn toggle_inheritance(&self, audit: bool) {
+        let protected = self.with_editor(|e| {
+            if audit {
+                e.audit_protected()
+            } else {
+                e.protected()
+            }
+        });
+        match protected {
+            None => return,
+            Some(true) => {
+                self.set_inheritance(audit, None);
+                return;
+            }
+            Some(false) => {}
         }
         let alert = adw::AlertDialog::new(
             Some(&tr("Disable Inheritance")),
-            Some(&tr(
-                "What should become of the entries inherited from the parent folder?",
-            )),
+            Some(&if audit {
+                tr("What should become of the auditing entries inherited from the parent folder?")
+            } else {
+                tr("What should become of the entries inherited from the parent folder?")
+            }),
         );
         alert.add_response("annuler", &tr("Cancel"));
         alert.add_response("supprimer", &tr("Remove All Inherited Entries"));
@@ -996,8 +647,8 @@ impl FileSecurityDialog {
         alert.connect_response(None, move |_, response| {
             if let Some(dialog) = weak.upgrade() {
                 match response {
-                    "convertir" => dialog.disable_inheritance(true),
-                    "supprimer" => dialog.disable_inheritance(false),
+                    "convertir" => dialog.set_inheritance(audit, Some(true)),
+                    "supprimer" => dialog.set_inheritance(audit, Some(false)),
                     _ => {}
                 }
             }
@@ -1005,27 +656,15 @@ impl FileSecurityDialog {
         alert.present(Some(self));
     }
 
-    fn disable_inheritance(&self, convert: bool) {
-        let imp = self.imp();
-        let Some(origin) = self.compose() else { return };
-        let off = ntfs::without_inheritance(&origin, convert);
-        *imp.explicit.borrow_mut() = ntfs::explicit_aces(&off);
-        imp.inherited.borrow_mut().clear();
-        imp.protected.set(true);
-        self.show();
-    }
-
-    fn enable_inheritance(&self) {
-        let imp = self.imp();
-        let Some(origin) = self.compose() else { return };
-        let parent = imp.ancestors.borrow().first().cloned().flatten();
-        let on = ntfs::with_inheritance(
-            &origin,
-            parent.as_ref().filter(|_| !self.path().is_empty()),
-            imp.folder.get(),
-        );
-        *imp.inherited.borrow_mut() = ntfs::inherited_of(&on);
-        imp.protected.set(false);
+    /// Inheritance of the permissions, or of the auditing entries, disabled (`convert`: the
+    /// inherited entries become explicit, else they go) or turned on again (`None`).
+    fn set_inheritance(&self, audit: bool, convert: Option<bool>) {
+        self.with_editor(|e| match (audit, convert) {
+            (false, Some(convert)) => e.disable_inheritance(convert),
+            (false, None) => e.enable_inheritance(),
+            (true, Some(convert)) => e.disable_audit_inheritance(convert),
+            (true, None) => e.enable_audit_inheritance(),
+        });
         self.show();
     }
 
@@ -1104,15 +743,7 @@ impl FileSecurityDialog {
         imp.principal_entry.set_text("");
         let (title, target) = (view.title.clone(), view.dn.clone());
         let name = move |dialog: &Self, sid: Sid| {
-            dialog.imp().names.borrow_mut().insert(
-                sid,
-                SidName {
-                    sid,
-                    name: title.clone(),
-                    dn: target.clone(),
-                    classes: Vec::new(),
-                },
-            );
+            dialog.with_editor(|e| e.add_name(sid, &title, &target));
             dialog.add(sid);
         };
         if let Some(sid) = sid {
@@ -1152,52 +783,12 @@ impl FileSecurityDialog {
 
     // --- Writing -----------------------------------------------------------------------------
 
-    /// Does the write call for a propagation (what the children inherit changes, « Replace »,
-    /// or the owner replaced below)?
-    fn propagates(&self) -> bool {
-        let imp = self.imp();
-        imp.folder.get()
-            && (self.propagates_dacl()
-                || imp.owner_replace_switch.is_active()
-                || self.propagates_audit())
-    }
-
-    /// Does the propagation recompute the auditing entries of the descendants (J8.7)?
-    fn propagates_audit(&self) -> bool {
-        let imp = self.imp();
-        if !imp.folder.get() || !imp.audit.get() {
-            return false;
-        }
-        if imp.audit_replace_switch.is_active() {
-            return true;
-        }
-        match (imp.after.borrow().as_ref(), imp.before.borrow().as_ref()) {
-            (Some(after), Some((_, before))) => ntfs::changes_children_audit(before, after),
-            _ => false,
-        }
-    }
-
-    /// Does the propagation recompute the DACL of the descendants?
-    fn propagates_dacl(&self) -> bool {
-        let imp = self.imp();
-        if !imp.folder.get() {
-            return false;
-        }
-        if imp.replace_switch.is_active() {
-            return true;
-        }
-        match (imp.after.borrow().as_ref(), imp.before.borrow().as_ref()) {
-            (Some(after), Some((_, before))) => ntfs::changes_children(before, after),
-            _ => false,
-        }
-    }
-
     fn proceed(&self) {
         self.changed();
         if !self.imp().continue_button.is_sensitive() {
             return;
         }
-        if !self.propagates() {
+        if self.with_editor(|e| e.propagates()) != Some(true) {
             self.propose(None);
             return;
         }
@@ -1230,75 +821,12 @@ impl FileSecurityDialog {
     /// The confirmation of a propagation, apart from the preview: how many elements, where
     /// their descriptors are saved, that it can be stopped and undone.
     fn confirm(&self, folders: usize, files: usize) {
-        let total = folders + files;
-        let replace = self.imp().replace_switch.is_active();
-        let dacl = self.propagates_dacl();
-        let heading = fill(
-            &tr_n(
-                "Propagate to {n} element?",
-                "Propagate to {n} elements?",
-                total as u64,
-            ),
-            &[("n", &total.to_string())],
-        );
-        let what = if replace {
-            tr(
-                "The permissions of the {dossiers} folders and {fichiers} files under {chemin} will be replaced by those they inherit: their explicit entries removed, their inheritance turned on again.",
-            )
-        } else {
-            tr(
-                "The inherited permissions of the {dossiers} folders and {fichiers} files under {chemin} will be computed again; their explicit entries stay, and nothing changes under a folder whose inheritance is disabled.",
-            )
+        self.sync();
+        let Some(confirmation) = self.with_editor(|e| e.confirmation(folders, files)) else {
+            return;
         };
-        let fields = [
-            ("dossiers", folders.to_string()),
-            ("fichiers", files.to_string()),
-            ("chemin", self.unc()),
-        ];
-        let fields: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
-        let mut first = Vec::new();
-        if dacl {
-            first.push(fill(&what, &fields));
-        }
-        if self.propagates_audit() {
-            first.push(fill(
-                &if self.imp().audit_replace_switch.is_active() {
-                    tr(
-                        "The auditing entries of the {dossiers} folders and {fichiers} files under {chemin} will be replaced by those they inherit.",
-                    )
-                } else {
-                    tr(
-                        "The inherited auditing entries of the {dossiers} folders and {fichiers} files under {chemin} will be computed again.",
-                    )
-                },
-                &fields,
-            ));
-        }
-        if self.imp().owner_replace_switch.is_active() {
-            let names = self.imp().names.borrow().clone();
-            let owner = self
-                .owner()
-                .map_or_else(|| tr("(unknown)"), |o| sv::sid_name(&o, Some(&names)));
-            let mut with_owner = fields.clone();
-            with_owner.push(("proprietaire", &owner));
-            first.push(fill(
-                &tr(
-                    "The owner of the {dossiers} folders and {fichiers} files under {chemin} will be {proprietaire}.",
-                ),
-                &with_owner,
-            ));
-        }
-        let text = format!(
-            "{}\n\n{}",
-            first.join(" "),
-            fill(
-                &tr(
-                    "Before an element is written, its descriptor is saved in {dossier}. The writing can be stopped: what is written stays written and saved. Ctrl+Z writes the saved descriptors back.",
-                ),
-                &[("dossier", &propagation::backup_dir().display().to_string(),)],
-            )
-        );
-        let alert = adw::AlertDialog::new(Some(&heading), Some(&text));
+        let total = confirmation.total;
+        let alert = adw::AlertDialog::new(Some(&confirmation.heading), Some(&confirmation.text));
         alert.add_response("annuler", &tr("Cancel"));
         alert.add_response("propager", &tr("Continue to the Preview"));
         alert.set_response_appearance("propager", adw::ResponseAppearance::Suggested);
@@ -1320,84 +848,14 @@ impl FileSecurityDialog {
     /// The changeset to the common preview: the descriptor if it changes, then the
     /// propagation of `count` elements if any.
     fn propose(&self, count: Option<usize>) {
-        let imp = self.imp();
-        let (Some(after), Some((before, before_sd))) =
-            (imp.after.borrow().clone(), imp.before.borrow().clone())
-        else {
+        self.sync();
+        let Some(changeset) = self.with_editor(|e| e.changeset(count)).flatten() else {
             return;
         };
-        let Ok(after_bytes) = after.encode() else {
-            return;
-        };
-        let files = self.files().clone();
-        let path = self.path();
-        let unc = self.unc();
-        let mut operations = Vec::new();
-        let mut remarks = Vec::new();
-        if !ntfs::same_permissions(&after, &before_sd)
-            || after.owner != before_sd.owner
-            || !ntfs::same_audit(&after, &before_sd)
-        {
-            operations.push(Operation::set_file_descriptor(
-                &files.server,
-                &files.share,
-                &path,
-                before,
-                after_bytes,
-            ));
-            remarks.push(fill(
-                &tr("NTFS permissions of {chemin}; the permissions of the share do not change."),
-                &[("chemin", &unc)],
-            ));
-        }
-        if after.owner != before_sd.owner {
-            let names = imp.names.borrow().clone();
-            let owner = after
-                .owner
-                .map_or_else(|| tr("(unknown)"), |o| sv::sid_name(&o, Some(&names)));
-            remarks.push(fill(
-                &tr("The owner of {chemin} becomes {proprietaire}."),
-                &[("chemin", &unc), ("proprietaire", &owner)],
-            ));
-        }
-        if let Some(n) = count {
-            let replace = imp.replace_switch.is_active();
-            let parts = propagation::Parts {
-                dacl: self.propagates_dacl(),
-                sacl: self
-                    .propagates_audit()
-                    .then(|| imp.audit_replace_switch.is_active()),
-                owner: if imp.owner_replace_switch.is_active() {
-                    after.owner
-                } else {
-                    None
-                },
-            };
-            operations.push(Operation::propagate_parts(
-                &files.server,
-                &files.share,
-                &path,
-                replace,
-                parts,
-                &propagation::new_id(),
-                n,
-            ));
-            remarks.push(tr(
-                "The propagation can be stopped from this window while it writes; what is written stays saved.",
-            ));
-        }
-        if ntfs::dacl_of(&after).is_empty() {
-            remarks.push(tr(
-                "Nobody but the owner will be able to open this element.",
-            ));
-        }
         let weak = self.downgrade();
         writes::propose(
             self,
-            Changeset {
-                operations,
-                remarks,
-            },
+            changeset,
             Options {
                 finished: Some(Box::new(move |report| {
                     if let Some(dialog) = weak.upgrade() {
@@ -1453,7 +911,7 @@ impl FileSecurityDialog {
             }
             i += 1;
         }
-        if imp.audit.get() {
+        if self.with_editor(|e| e.has_audit()) == Some(true) {
             out.push(format!(
                 "audit, héritage | {}",
                 imp.audit_inheritance_row.subtitle().unwrap_or_default()
@@ -1478,45 +936,30 @@ impl FileSecurityDialog {
     /// Adds an auditing entry without the dialog: `sid`, `reussite`, `echec` or `tout`,
     /// `mask`, scope by its index in `SCOPES` (trials).
     pub fn trial_add_audit(&self, sid: &str, kind: &str, mask: u32, scope: usize) {
-        use annuaire_codecs::sd::{FAILED_ACCESS_ACE, SUCCESSFUL_ACCESS_ACE, SYSTEM_AUDIT};
         let Ok(sid) = sid.parse::<Sid>() else { return };
-        let scope = if self.imp().folder.get() {
-            shv::SCOPES
-                .get(scope)
-                .copied()
-                .unwrap_or(shv::Scope::FolderSubfoldersFiles)
-        } else {
-            shv::Scope::ThisFolder
+        let kind = match kind {
+            "echec" => AuditKind::Failure,
+            "tout" => AuditKind::All,
+            _ => AuditKind::Success,
         };
-        if let Some(mut ace) = shv::entry_ace(false, mask, scope, false, &sid) {
-            ace.ace_type = SYSTEM_AUDIT;
-            ace.flags |= match kind {
-                "echec" => FAILED_ACCESS_ACE,
-                "tout" => SUCCESSFUL_ACCESS_ACE | FAILED_ACCESS_ACE,
-                _ => SUCCESSFUL_ACCESS_ACE,
-            };
-            ntfs::merge_into(&mut self.imp().audit_explicit.borrow_mut(), ace);
-        }
+        self.with_editor(|e| e.add_plain_audit(&sid, kind, mask, scope));
         self.show();
     }
 
     /// Removes the explicit auditing entries of `sid` (trials).
     pub fn trial_remove_audit(&self, sid: &str) {
         let Ok(sid) = sid.parse::<Sid>() else { return };
-        self.imp()
-            .audit_explicit
-            .borrow_mut()
-            .retain(|a| a.sid() != Some(sid));
+        self.with_editor(|e| e.remove_audit_sid(&sid));
         self.show();
     }
 
     /// `convertir`, `supprimer` or `activer`, for the auditing entries (trials).
     pub fn trial_audit_inheritance(&self, how: &str) {
         match how {
-            "convertir" => self.disable_audit_inheritance(true),
-            "supprimer" => self.disable_audit_inheritance(false),
+            "convertir" => self.set_inheritance(true, Some(true)),
+            "supprimer" => self.set_inheritance(true, Some(false)),
             _ => {
-                if self.imp().audit_protected.get() {
+                if self.with_editor(|e| e.audit_protected()) == Some(true) {
                     self.audit_inheritance();
                 }
             }
@@ -1538,36 +981,23 @@ impl FileSecurityDialog {
     /// scope by its index in `SCOPES` (trials).
     pub fn trial_add(&self, sid: &str, deny: bool, mask: u32, scope: usize) {
         let Ok(sid) = sid.parse::<Sid>() else { return };
-        let scope = if self.imp().folder.get() {
-            shv::SCOPES
-                .get(scope)
-                .copied()
-                .unwrap_or(shv::Scope::FolderSubfoldersFiles)
-        } else {
-            shv::Scope::ThisFolder
-        };
-        if let Some(ace) = shv::entry_ace(deny, mask, scope, false, &sid) {
-            ntfs::merge_into(&mut self.imp().explicit.borrow_mut(), ace);
-        }
+        self.with_editor(|e| e.add_plain(&sid, deny, mask, scope));
         self.show();
     }
 
     /// Removes the explicit entries of `sid` (trials).
     pub fn trial_remove(&self, sid: &str) {
         let Ok(sid) = sid.parse::<Sid>() else { return };
-        self.imp()
-            .explicit
-            .borrow_mut()
-            .retain(|a| a.sid() != Some(sid));
+        self.with_editor(|e| e.remove_sid(&sid));
         self.show();
     }
 
     /// `convertir`, `supprimer` (inheritance disabled) or `activer` (trials).
     pub fn trial_inheritance(&self, how: &str) {
         match how {
-            "convertir" => self.disable_inheritance(true),
-            "supprimer" => self.disable_inheritance(false),
-            _ => self.enable_inheritance(),
+            "convertir" => self.set_inheritance(false, Some(true)),
+            "supprimer" => self.set_inheritance(false, Some(false)),
+            _ => self.set_inheritance(false, None),
         }
     }
 
@@ -1629,42 +1059,6 @@ impl FileSecurityDialog {
     }
 }
 
-/// Names of SIDs: by the directory, then, for those it does not name, by the file server
-/// (`lsarpc`); a name the server gives is `DOMAIN\name`.
-pub fn name_all(
-    connection: Option<Arc<annuaire_core::connection::Connection>>,
-    server: &str,
-    sids: HashSet<Sid>,
-    protection: annuaire_core::sysvol::Protection,
-) -> Names {
-    let mut names: Names = connection
-        .and_then(|c| annuaire_core::security::name_sids(&c, sids.clone()).ok())
-        .unwrap_or_default();
-    let missing: Vec<Sid> = sids
-        .into_iter()
-        .filter(|s| names.get(s).is_none_or(|n| n.name.is_empty()))
-        .filter(|s| sv::sid_name(s, None) == s.to_string())
-        .collect();
-    if missing.is_empty() {
-        return names;
-    }
-    let options = protection.options(std::time::Duration::from_secs(30));
-    if let Ok(found) = annuaire_core::lsarpc::name_sids(server, &missing, &options) {
-        for (sid, name) in found {
-            names.insert(
-                sid,
-                SidName {
-                    sid,
-                    name,
-                    dn: String::new(),
-                    classes: Vec::new(),
-                },
-            );
-        }
-    }
-    names
-}
-
 // --- One permission entry -----------------------------------------------------------------------
 
 /// What follows the entry dialog: the entry chosen.
@@ -1689,11 +1083,8 @@ mod entry_imp {
         #[template_child]
         pub rights_group: TemplateChild<adw::PreferencesGroup>,
         pub rights: RefCell<Vec<(u32, adw::SwitchRow)>>,
-        pub original: RefCell<Option<Ace>>,
-        pub folder: Cell<bool>,
-        /// An auditing entry (SACL, J8.7), not a permission.
-        pub audit: Cell<bool>,
-        pub mask: Cell<u32>,
+        /// The entry being chosen (`ntfs_editor::AceForm`).
+        pub form: RefCell<Option<AceForm>>,
         pub updating: Cell<bool>,
         pub chosen: RefCell<Option<Chosen>>,
     }
@@ -1746,59 +1137,38 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::ShortcutManager;
 }
 
-/// The levels of the « Permissions » choice: the basic ones, then « Special permissions ».
-fn levels() -> Vec<FileLevel> {
-    let mut all = shv::FILE_LEVELS.to_vec();
-    all.push(FileLevel::Special);
-    all
-}
-
 impl FileAceDialog {
     pub fn new(name: &str, ace: Ace, folder: bool, audit: bool, chosen: Chosen) -> Self {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
         imp.title.set_subtitle(&glib::markup_escape_text(name));
-        imp.folder.set(folder);
-        imp.audit.set(audit);
+        let form = AceForm::new(ace, folder, audit);
         imp.updating.set(true);
-        if audit {
-            // As the « Auditing Entry » of Windows: success, failure, or both.
-            let title = tr("Auditing Entry");
+        if let Some(title) = form.title() {
             dialog.set_title(&title);
             imp.title.set_title(&title);
-            let kinds = [tr("Success"), tr("Failure"), tr("All (auditing)")];
+        }
+        // As the « Auditing Entry » of Windows: success, failure, or both.
+        if let Some(kinds) = form.kinds() {
             let kinds: Vec<&str> = kinds.iter().map(String::as_str).collect();
             imp.type_row.set_model(Some(&gtk::StringList::new(&kinds)));
-            let success = ace.flags & annuaire_codecs::sd::SUCCESSFUL_ACCESS_ACE != 0;
-            let failure = ace.flags & annuaire_codecs::sd::FAILED_ACCESS_ACE != 0;
-            imp.type_row.set_selected(match (success, failure) {
-                (true, true) => 2,
-                (false, true) => 1,
-                _ => 0,
-            });
-        } else {
-            imp.type_row.set_selected(u32::from(ace.is_deny()));
         }
-        let scopes: Vec<String> = shv::SCOPES.iter().map(|s| shv::scope_text(*s)).collect();
+        imp.type_row.set_selected(form.kind() as u32);
+        let scopes = form.scopes();
         let scopes: Vec<&str> = scopes.iter().map(String::as_str).collect();
         imp.scope_row
             .set_model(Some(&gtk::StringList::new(&scopes)));
-        let scope = shv::scope_of(ace.flags);
-        imp.scope_row
-            .set_selected(shv::SCOPES.iter().position(|s| *s == scope).unwrap_or(1) as u32);
+        imp.scope_row.set_selected(form.scope() as u32);
         imp.scope_row.set_visible(folder);
         imp.one_level_switch.set_visible(folder);
-        imp.one_level_switch
-            .set_active(ace.flags & annuaire_codecs::sd::NO_PROPAGATE_INHERIT_ACE != 0);
-        let texts: Vec<String> = levels().iter().map(|l| shv::file_level_text(*l)).collect();
+        imp.one_level_switch.set_active(form.one_level());
+        let texts = form.levels();
         let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         imp.level_row.set_model(Some(&gtk::StringList::new(&texts)));
-        let mask = shv::file_mask(ace.mask());
-        imp.mask.set(mask);
-        for bit in shv::FINE_RIGHTS {
+        for (bit, title, active) in form.rights() {
             let row = adw::SwitchRow::builder()
-                .title(shv::fine_right_text(bit, folder))
-                .active(mask & bit != 0)
+                .title(title)
+                .active(active)
                 .build();
             let weak = dialog.downgrade();
             row.connect_active_notify(move |_| {
@@ -1809,18 +1179,22 @@ impl FileAceDialog {
             imp.rights_group.add(&row);
             imp.rights.borrow_mut().push((bit, row));
         }
-        *imp.original.borrow_mut() = Some(ace);
+        *imp.form.borrow_mut() = Some(form);
         *imp.chosen.borrow_mut() = Some(chosen);
         dialog.show_level();
         imp.updating.set(false);
         dialog
     }
 
+    /// `work` on the form; it is borrowed for the time of `work`: no widget is touched from it.
+    fn with_form<T>(&self, work: impl FnOnce(&mut AceForm) -> T) -> Option<T> {
+        self.imp().form.borrow_mut().as_mut().map(work)
+    }
+
     fn show_level(&self) {
-        let imp = self.imp();
-        let level = shv::file_level(imp.mask.get());
-        let index = levels().iter().position(|l| *l == level).unwrap_or(0);
-        imp.level_row.set_selected(index as u32);
+        if let Some(index) = self.with_form(|f| f.level()) {
+            self.imp().level_row.set_selected(index as u32);
+        }
     }
 
     fn level_chosen(&self) {
@@ -1828,14 +1202,10 @@ impl FileAceDialog {
         if imp.updating.get() {
             return;
         }
-        let Some(level) = levels().get(imp.level_row.selected() as usize).copied() else {
+        let selected = imp.level_row.selected() as usize;
+        let Some(mask) = self.with_form(|f| f.choose_level(selected)).flatten() else {
             return;
         };
-        if level == FileLevel::Special {
-            return;
-        }
-        let mask = shv::file_level_mask(level);
-        imp.mask.set(mask);
         imp.updating.set(true);
         for (bit, row) in imp.rights.borrow().iter() {
             row.set_active(mask & bit != 0);
@@ -1848,16 +1218,13 @@ impl FileAceDialog {
         if imp.updating.get() {
             return;
         }
-        let mut mask = imp.mask.get() & shv::SYNCHRONIZE;
-        for (bit, row) in imp.rights.borrow().iter() {
-            if row.is_active() {
-                mask |= bit;
-            }
-        }
-        if mask & !shv::SYNCHRONIZE != 0 {
-            mask |= shv::SYNCHRONIZE;
-        }
-        imp.mask.set(mask);
+        let bits = imp
+            .rights
+            .borrow()
+            .iter()
+            .filter(|(_, row)| row.is_active())
+            .fold(0, |bits, (bit, _)| bits | bit);
+        self.with_form(|f| f.set_rights(bits));
         imp.updating.set(true);
         self.show_level();
         imp.updating.set(false);
@@ -1867,43 +1234,18 @@ impl FileAceDialog {
     /// read on Windows stays generic).
     fn entry(&self) -> Option<Ace> {
         let imp = self.imp();
-        let original = imp.original.borrow().clone()?;
-        let sid = original.sid()?;
-        let folder = imp.folder.get();
-        let scope = if folder {
-            shv::SCOPES
-                .get(imp.scope_row.selected() as usize)
-                .copied()
-                .unwrap_or(shv::Scope::FolderSubfoldersFiles)
-        } else {
-            shv::Scope::ThisFolder
-        };
-        let one_level = folder && imp.one_level_switch.is_active();
-        let audit = imp.audit.get();
-        let mut ace = shv::entry_ace(
-            !audit && imp.type_row.selected() == 1,
-            imp.mask.get(),
-            scope,
-            one_level,
-            &sid,
-        )?;
-        if audit {
-            use annuaire_codecs::sd::{FAILED_ACCESS_ACE, SUCCESSFUL_ACCESS_ACE, SYSTEM_AUDIT};
-            ace.ace_type = SYSTEM_AUDIT;
-            ace.flags |= match imp.type_row.selected() {
-                1 => FAILED_ACCESS_ACE,
-                2 => SUCCESSFUL_ACCESS_ACE | FAILED_ACCESS_ACE,
-                _ => SUCCESSFUL_ACCESS_ACE,
-            };
-        }
-        let same = ace.ace_type == original.ace_type
-            && ace.flags == original.flags & !annuaire_codecs::sd::INHERITED_ACE
-            && ace.mask() == shv::file_mask(original.mask());
-        Some(if same && !original.is_inherited() {
-            original
-        } else {
-            ace
+        let (kind, scope, one_level) = (
+            imp.type_row.selected() as usize,
+            imp.scope_row.selected() as usize,
+            imp.one_level_switch.is_active(),
+        );
+        self.with_form(|f| {
+            f.set_kind(kind);
+            f.set_scope(scope);
+            f.set_one_level(one_level);
+            f.entry()
         })
+        .flatten()
     }
 
     fn confirm(&self) {

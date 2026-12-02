@@ -284,7 +284,7 @@ fn computers_and_contacts() -> Result<()> {
 const JOIN_OU: &str = "Jonction-J92";
 const JOIN_GROUP: &str = "J92-Joindre";
 const JOIN_USER: &str = "j92.joindre";
-/// The station of the lab (VM 125), its NetBIOS name.
+/// The station of the lab, its NetBIOS name.
 const STATION: &str = "ANNUAIRE-POSTE1";
 
 /// Where the account of the station is created: `ANNUAIRE_LABO_JONCTION_OU`, otherwise the OU of

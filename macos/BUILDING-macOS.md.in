@@ -1,0 +1,71 @@
+# Construire Calinda @VERSION@ pour macOS
+
+Cette archive contient tout ce qu'il faut pour construire l'application macOS de Calinda sans
+accès au réseau : les sources de l'application (Swift et Rust), celles du moteur commun avec la
+version GNOME, le catalogue de traduction, et une copie des crates Rust dont elles dépendent,
+prise sur crates.io au moment où l'archive a été faite. Les crates qui ne servent qu'à d'autres
+systèmes que macOS y sont en général vides : seul leur `Cargo.toml` reste, pour que
+`Cargo.lock` se résolve.
+
+## Prérequis
+
+- Un Mac à processeur Apple (arm64), macOS 14 ou plus récent.
+- Xcode, avec ses outils en ligne de commande (`swift`, `xcodebuild`, `codesign`) : Xcode 16 ou
+  plus récent, le paquet Swift déclarant `swift-tools-version: 6.0`. Après l'installation,
+  `xcode-select -p` doit désigner Xcode, et sa licence avoir été acceptée une fois.
+- Une chaîne Rust installée par [rustup](https://rustup.rs), en version 1.88 ou plus récente
+  (`rust-version` du workspace, imposée par uniffi 0.33), avec sa cible native
+  `aarch64-apple-darwin` et les composants `rustfmt` et `clippy` si l'on construit avec
+  `--test`.
+- Rien d'autre : ni Homebrew, ni OpenSSL du système, ni git. OpenSSL est compilé depuis les
+  sources que contient la crate `openssl-src` et lié statiquement ; Kerberos (GSS), Security,
+  SQLite et iconv sont ceux de macOS.
+
+## Construire
+
+Depuis le dossier qui contient l'archive :
+
+```sh
+tar -xJf calinda-@VERSION@-macos-source.tar.xz
+cd calinda-@VERSION@
+macos/build.sh --test
+macos/package.sh --no-build
+```
+
+Les crates viennent de `macos/vendor-cargo`, que `macos/.cargo/config.toml` met à la place de
+crates.io ; ce fichier impose aussi le mode hors ligne, si bien que cargo ne tente aucun
+téléchargement. Le paquet Swift n'a pas de dépendance extérieure.
+
+`macos/build.sh --test` vérifie d'abord le format et les lints du pont Rust et passe ses tests
+unitaires, puis construit, dans l'ordre : le pont en bibliothèque statique, ses liaisons Swift
+générées par uniffi, un XCFramework, le paquet Swift, et enfin le bundle avec son icône. Il
+produit `macos/build/Calinda.app` et l'outil d'essai en ligne de commande
+`macos/build/calinda-essai`, et vérifie pour finir, par `otool -L`, que l'application ne dépend
+que de bibliothèques du système. Sans `--test`, les vérifications sont sautées.
+
+`macos/package.sh --no-build` fait de l'application déjà construite l'image disque
+`macos/build/Calinda-@VERSION@-arm64.dmg`, avec `Calinda.app` et un lien vers `/Applications`
+où la glisser. Sans `--no-build`, il lance d'abord `macos/build.sh --test`.
+
+## Signature
+
+L'application est signée ad hoc (`codesign --sign -`), sans certificat. Elle s'ouvre sans
+avertissement sur le Mac qui l'a construite. Copiée sur un autre Mac, elle est refusée par
+Gatekeeper tant qu'elle n'est pas signée par un certificat Developer ID et notarisée par Apple ;
+les commandes sont en tête de `macos/package.sh`. Au premier lancement, macOS demande
+l'autorisation d'accéder au réseau local, sans laquelle aucun contrôleur de domaine du réseau
+local ne répond (`macos/README.md`, « Réseau local »).
+
+## Pour aller plus loin
+
+`macos/README.md` décrit l'organisation du code, l'outil `calinda-essai` et les conventions du
+pont entre Rust et Swift. Le mode d'emploi de l'application est dans `docs/utilisation.md`
+(en anglais : `docs/utilisation.en.md`), les changements de chaque version dans
+`CHANGELOG.md`.
+
+## Licence
+
+Calinda est distribué sous la licence publique générale GNU, version 3 ou ultérieure
+(GPL-3.0-or-later), dont le texte est dans `COPYING`. Les crates de `macos/vendor-cargo` et de
+`rust/vendor` gardent chacune sa propre licence, indiquée dans son `Cargo.toml` et ses fichiers
+de licence.

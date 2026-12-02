@@ -3,7 +3,9 @@
 
 //! Attribute editor, « Attributes » tab of the sheet (J4.4, `annuaire.ui.attributs`):
 //! structure in `attributs.blp`, `dialogue-attribut.blp` and `dialogue-classes.blp`, logic in
-//! `attribute_views` and `inputs`. The tab reads, when it is opened, the whole object on the
+//! `attribute_views` and `inputs`, state in `annuaire_views::attribute_editor` (what is read,
+//! the values and the classes being changed): this file builds the widgets and runs the
+//! readings. The tab reads, when it is opened, the whole object on the
 //! source (`EDITOR_ATTRIBUTES`) and the schema (once per source), in parallel, without
 //! delaying the sheet. Enter or a double click on a row opens its values; a change checked
 //! against the syntax goes to the draft of the sheet, as the inputs of the other tabs, and is
@@ -16,13 +18,13 @@ use std::sync::Arc;
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use annuaire_core::cache::Source;
-use annuaire_core::schema::SchemaError;
+use annuaire_views::attribute_editor::{
+    self as editor, ClassesDraft, Received, TabStep, ValueDraft,
+};
 use gtk::{gio, glib};
 
-use crate::attribute_views::{self as av, AttributeLine, AuxiliaryClass};
-use crate::errors;
-use crate::i18n::{fill, tr, tr_n};
-use crate::inputs;
+use crate::attribute_views::AttributeLine;
+use crate::i18n::tr;
 use crate::sheet_views::AttributeEdit;
 
 /// The changes waiting in the draft of the sheet (it changes at each reading).
@@ -109,12 +111,10 @@ mod imp {
     use std::sync::Arc;
 
     use annuaire_core::cache::Source;
-    use annuaire_core::schema::Schema;
-    use annuaire_core::source::Record;
+    use annuaire_views::attribute_editor::Editor;
     use gtk::glib;
     use gtk::subclass::prelude::*;
 
-    use crate::attribute_views::AttributeLine;
     use crate::scope::TemplateScope;
 
     #[derive(Default, gtk::CompositeTemplate)]
@@ -143,13 +143,8 @@ mod imp {
         pub read_only: Cell<bool>,
         pub edits: OnceCell<super::Edits>,
         pub keep: OnceCell<super::Keep>,
-        /// The rows no longer show the draft (refreshed when shown).
-        pub stale: Cell<bool>,
-        pub read: RefCell<Option<(Record, Arc<Schema>)>>,
-        pub all: RefCell<Vec<AttributeLine>>,
-        /// Number of the reading in progress: an answer of an outdated reading is ignored.
-        pub reading: Cell<u64>,
-        pub busy: Cell<bool>,
+        /// What was read, the rows and the reading in progress.
+        pub editor: RefCell<Editor>,
     }
 
     impl std::fmt::Debug for AttributesPage {
@@ -205,13 +200,6 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::Orientable;
 }
 
-fn schema_message(error: &SchemaError, domain: &str) -> String {
-    match error {
-        SchemaError::Failure(f) => errors::failure_problem(f, domain).message,
-        SchemaError::Search(e) => errors::search_problem(e, domain).message,
-    }
-}
-
 impl AttributesPage {
     /// `edits` gives those of the draft of the sheet; `keep` puts a change there
     /// (`configurer`).
@@ -227,6 +215,7 @@ impl AttributesPage {
         let _ = imp.source.set(source);
         let _ = imp.dn.set(dn.to_owned());
         imp.read_only.set(read_only);
+        imp.editor.borrow_mut().set_read_only(read_only);
         let _ = imp.edits.set(edits);
         let _ = imp.keep.set(keep);
     }
@@ -234,19 +223,22 @@ impl AttributesPage {
     /// The tab becomes visible: read the object if it is not, else bring the rows up to date
     /// with the draft (`montrer`).
     pub fn show_tab(&self) {
-        let imp = self.imp();
-        if imp.read.borrow().is_none() {
-            self.load();
-        } else if imp.stale.get() {
-            self.fill();
+        let step = self.imp().editor.borrow().shown();
+        match step {
+            TabStep::Read => self.load(),
+            TabStep::Fill => self.fill(),
+            TabStep::Nothing => {}
         }
     }
 
     /// The draft of the sheet changed: rows to redo, at once if shown (`rafraichir`).
     pub fn refresh(&self) {
-        let imp = self.imp();
-        imp.stale.set(true);
-        if self.is_mapped() && imp.read.borrow().is_some() {
+        let now = self
+            .imp()
+            .editor
+            .borrow_mut()
+            .draft_changed(self.is_mapped());
+        if now {
             self.fill();
         }
     }
@@ -254,11 +246,8 @@ impl AttributesPage {
     /// The object was read again (« Read again »): read at the next opening, at once if the
     /// tab is shown (`invalider`).
     pub fn invalidate(&self) {
-        let imp = self.imp();
-        imp.read.take();
-        imp.reading.set(imp.reading.get() + 1);
-        imp.busy.set(false);
-        if self.is_mapped() {
+        let now = self.imp().editor.borrow_mut().invalidate(self.is_mapped());
+        if now {
             self.load();
         }
     }
@@ -268,47 +257,27 @@ impl AttributesPage {
         let Some(source) = imp.source.get().cloned() else {
             return;
         };
-        if imp.busy.replace(true) {
+        let Some(number) = imp.editor.borrow_mut().start_reading() else {
             return;
-        }
-        let number = imp.reading.get() + 1;
-        imp.reading.set(number);
+        };
         imp.state.set_visible_child_name("chargement");
         let dn = imp.dn.get().cloned().unwrap_or_default();
         let domain = source.profile().domain.clone();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
             // The object and the schema in parallel.
-            let (for_record, for_schema, asked) = (source.clone(), source, dn.clone());
-            let record =
-                gio::spawn_blocking(move || for_record.record(&asked, &av::EDITOR_ATTRIBUTES));
-            let schema = gio::spawn_blocking(move || for_schema.schema());
-            let (record, schema) = (record.await, schema.await);
+            let read = gio::spawn_blocking(move || editor::read(&source, &dn)).await;
             let Some(page) = weak.upgrade() else { return };
             let imp = page.imp();
-            if number != imp.reading.get() || !imp.busy.get() {
-                return; // outdated reading
-            }
-            imp.busy.set(false);
-            let failed = |message: &str| {
-                imp.error
-                    .set_description(Some(&glib::markup_escape_text(message)));
-                imp.state.set_visible_child_name("erreur");
-            };
-            let (Ok(record), Ok(schema)) = (record, schema) else {
-                return;
-            };
-            let schema = match schema {
-                Ok(schema) => schema,
-                Err(error) => return failed(&schema_message(&error, &domain)),
-            };
-            match record {
-                Ok(Some(record)) => {
-                    *imp.read.borrow_mut() = Some((record, schema));
-                    page.fill();
+            let received = imp.editor.borrow_mut().received(number, read.ok(), &domain);
+            match received {
+                Received::Ignored => {} // outdated reading
+                Received::Read => page.fill(),
+                Received::Failed(message) => {
+                    imp.error
+                        .set_description(Some(&glib::markup_escape_text(&message)));
+                    imp.state.set_visible_child_name("erreur");
                 }
-                Ok(None) => failed(&tr("This object no longer exists.")),
-                Err(failure) => failed(&errors::failure_problem(&failure, &domain).message),
             }
         });
     }
@@ -321,80 +290,39 @@ impl AttributesPage {
     fn fill(&self) {
         let imp = self.imp();
         let edits = self.edits();
-        {
-            let read = imp.read.borrow();
-            let Some((record, schema)) = read.as_ref() else {
-                return;
-            };
-            imp.stale.set(false);
-            *imp.all.borrow_mut() = av::lines(
-                &record.entry.dn,
-                &record.entry.attributes,
-                schema,
-                &edits,
-                imp.read_only.get(),
-            );
+        if !imp.editor.borrow_mut().fill(&edits) {
+            return;
         }
         self.apply_filter();
-        // No objectClass in allowedAttributesEffective with Samba: the DC will decide.
-        let class = imp
-            .all
-            .borrow()
-            .iter()
-            .any(|x| x.name.eq_ignore_ascii_case("objectclass"));
         imp.classes_button
-            .set_sensitive(class && !imp.read_only.get());
+            .set_sensitive(imp.editor.borrow().classes_editable());
     }
 
     /// Puts the change in the draft; a message if it is refused (`_garder`).
     fn keep(&self, line: &AttributeLine, wanted: Vec<Vec<u8>>) -> Option<String> {
-        let edit = AttributeEdit {
-            attribute: line.name.clone(),
-            single: line.single(),
-            origin: line.values.clone(),
-            wanted,
-        };
         let keep = self.imp().keep.get()?.clone();
-        if let Some(problem) = keep(edit) {
+        if let Some(problem) = keep(editor::edit_of(line, wanted)) {
             return Some(problem);
         }
         self.fill();
         None
     }
 
+    fn give(&self) -> Give {
+        let weak = self.downgrade();
+        Rc::new(move |line, wanted| weak.upgrade().and_then(|page| page.keep(line, wanted)))
+    }
+
     /// « Auxiliary Classes… » (`edit_classes`).
     fn classes(&self) -> Option<ClassesDialog> {
-        let imp = self.imp();
-        let read = imp.read.borrow();
-        let (_, schema) = read.as_ref()?;
-        let all = imp.all.borrow();
-        let class = all
-            .iter()
-            .find(|x| x.name.eq_ignore_ascii_case("objectclass"))
-            .cloned()?;
-        let text = |v: &Vec<u8>| String::from_utf8_lossy(v).into_owned();
-        let read_classes: Vec<String> = class.values.iter().map(text).collect();
-        let wanted: Vec<String> = class.wanted.iter().map(text).collect();
-        let filled: HashSet<String> = all
-            .iter()
-            .filter(|x| x.filled())
-            .map(|x| x.name.to_lowercase())
-            .collect();
-        let offered = av::auxiliary_classes(&read_classes, schema, &wanted, &filled);
-        drop(all);
-        drop(read);
-        let weak = self.downgrade();
-        let dialog = ClassesDialog::new(
-            class,
-            offered,
-            Rc::new(move |line, wanted| weak.upgrade().and_then(|page| page.keep(line, wanted))),
-        );
+        let draft = self.imp().editor.borrow().classes()?;
+        let dialog = ClassesDialog::new(draft, self.give());
         dialog.present(Some(self));
         Some(dialog)
     }
 
     fn filter_changed(&self) {
-        if self.imp().read.borrow().is_some() {
+        if self.imp().editor.borrow().is_read() {
             self.apply_filter();
         }
     }
@@ -406,56 +334,33 @@ impl AttributesPage {
             .selected_item()
             .and_downcast::<Line>()
             .map(|l| l.view().name.clone());
-        let all = imp.all.borrow();
-        let shown = av::filter(
-            &all,
+        let editor = imp.editor.borrow();
+        let shown = editor.shown_lines(
             &imp.search.text(),
             imp.filled_button.is_active(),
             imp.editable_button.is_active(),
+            chosen.as_deref(),
         );
         let objects: Vec<glib::Object> = shown
+            .lines
             .iter()
             .map(|x| Line::new((*x).clone()).upcast())
             .collect();
         imp.store.splice(0, imp.store.n_items(), &objects);
-        imp.count
-            .set_label(&av::describe_count(shown.len(), all.len()));
-        imp.state
-            .set_visible_child_name(if shown.is_empty() { "vide" } else { "liste" });
-        let position = shown
-            .iter()
-            .position(|x| chosen.as_deref() == Some(x.name.as_str()))
-            .and_then(|p| u32::try_from(p).ok());
+        imp.count.set_label(&shown.count);
+        imp.state.set_visible_child_name(if shown.lines.is_empty() {
+            "vide"
+        } else {
+            "liste"
+        });
+        let position = shown.selected.and_then(|p| u32::try_from(p).ok());
         imp.selection
             .set_selected(position.unwrap_or(gtk::INVALID_LIST_POSITION));
     }
 
     /// Every row once read, as `name, type, state, reason, values` (trials).
     pub fn trial_lines(&self) -> Option<Vec<String>> {
-        let imp = self.imp();
-        imp.read.borrow().as_ref()?;
-        Some(
-            imp.all
-                .borrow()
-                .iter()
-                .map(|l| {
-                    let values: Vec<String> = l
-                        .values
-                        .iter()
-                        .map(|v| av::show(l.description.as_ref(), &l.name, v, true))
-                        .collect();
-                    format!(
-                        "{}\t{}\t{}\t{}\t{}\t{}",
-                        l.name,
-                        l.kind(),
-                        l.state(),
-                        l.reason.clone().unwrap_or_default(),
-                        l.summary(),
-                        values.join(" | ")
-                    )
-                })
-                .collect(),
-        )
+        self.imp().editor.borrow().trial_lines()
     }
 
     /// Opens the values of `name`, types `text` and confirms; `classe:NAME` ticks or unticks
@@ -467,22 +372,12 @@ impl AttributesPage {
             }
             return;
         }
-        let line = self
-            .imp()
-            .all
-            .borrow()
-            .iter()
-            .find(|l| l.name.eq_ignore_ascii_case(name))
-            .cloned();
+        let line = self.imp().editor.borrow().line(name).cloned();
         let Some(line) = line else {
             eprintln!("essai attribut : {name} absent");
             return;
         };
-        let weak = self.downgrade();
-        let dialog = AttributeDialog::new(
-            &line,
-            Rc::new(move |line, wanted| weak.upgrade().and_then(|page| page.keep(line, wanted))),
-        );
+        let dialog = AttributeDialog::new(&line, self.give());
         dialog.present(Some(self));
         let confirmed = dialog.trial_confirm(text);
         eprintln!(
@@ -497,12 +392,7 @@ impl AttributesPage {
             return;
         };
         imp.selection.set_selected(position);
-        let weak = self.downgrade();
-        AttributeDialog::new(
-            line.view(),
-            Rc::new(move |line, wanted| weak.upgrade().and_then(|page| page.keep(line, wanted))),
-        )
-        .present(Some(self));
+        AttributeDialog::new(line.view(), self.give()).present(Some(self));
     }
 }
 
@@ -512,12 +402,12 @@ type Give = Rc<dyn Fn(&AttributeLine, Vec<Vec<u8>>) -> Option<String>>;
 // --- Dialog of the values of an attribute ------------------------------------------------
 
 mod dialog_imp {
-    use std::cell::{Cell, OnceCell, RefCell};
+    use std::cell::{OnceCell, RefCell};
 
     use adw::subclass::prelude::*;
+    use annuaire_views::attribute_editor::ValueDraft;
     use gtk::glib;
 
-    use crate::attribute_views::AttributeLine;
     use crate::scope::TemplateScope;
 
     #[derive(Default, gtk::CompositeTemplate)]
@@ -549,11 +439,9 @@ mod dialog_imp {
         pub add_entry: TemplateChild<adw::EntryRow>,
         #[template_child]
         pub message: TemplateChild<gtk::Label>,
-        pub line: OnceCell<AttributeLine>,
         pub give: OnceCell<super::Give>,
-        pub wanted: RefCell<Vec<Vec<u8>>>,
-        pub invalid: Cell<bool>,
-        pub initial: RefCell<String>,
+        /// The values being changed; set by `new`.
+        pub draft: RefCell<Option<ValueDraft>>,
     }
 
     impl std::fmt::Debug for AttributeDialog {
@@ -585,7 +473,7 @@ mod dialog_imp {
                 }),
                 ("addition_changed", |d, _| {
                     let entry = d.imp().add_entry.get();
-                    d.check(&entry, true);
+                    d.check(&entry);
                     None
                 }),
                 ("add", |d, _| {
@@ -617,52 +505,47 @@ impl AttributeDialog {
     fn new(line: &AttributeLine, give: Give) -> Self {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
-        let _ = imp.line.set(line.clone());
+        let draft = ValueDraft::new(line);
+        let form = draft.form();
+        *imp.draft.borrow_mut() = Some(draft);
         let _ = imp.give.set(give);
-        *imp.wanted.borrow_mut() = line.wanted.clone();
-        dialog.set_title(&line.name);
-        imp.title.set_title(&line.name);
-        let description = av::attribute_description(line);
-        imp.title.set_subtitle(&description);
-        imp.syntax_row.set_subtitle(&description);
-        imp.reason_row.set_visible(!line.editable());
+        dialog.set_title(&form.title);
+        imp.title.set_title(&form.title);
+        imp.title.set_subtitle(&form.description);
+        imp.syntax_row.set_subtitle(&form.description);
+        imp.reason_row.set_visible(form.reason.is_some());
         imp.reason_row.set_subtitle(&glib::markup_escape_text(
-            line.reason.as_deref().unwrap_or(""),
+            form.reason.as_deref().unwrap_or(""),
         ));
-        let editable = line.editable() && line.description.is_some();
-        let single = editable && line.single();
-        imp.single_group.set_visible(single);
-        imp.values_group.set_visible(!single);
-        imp.add_group.set_visible(editable && !line.single());
-        imp.confirm_button.set_visible(editable);
-        if !editable {
+        imp.single_group.set_visible(form.single);
+        imp.values_group.set_visible(!form.single);
+        imp.add_group.set_visible(form.addable);
+        imp.confirm_button.set_visible(form.editable);
+        if !form.editable {
             imp.cancel_button.set_label(&tr("Close"));
         }
-        imp.message.set_label(&if editable {
-            av::input_help(line)
-        } else {
-            String::new()
-        });
-        if let (true, Some(d)) = (single, line.description.as_ref()) {
-            let text = line
-                .wanted
-                .first()
-                .map(|v| annuaire_core::schema::edit_text(d, v))
-                .unwrap_or_default();
-            *imp.initial.borrow_mut() = text.clone();
-            imp.value_entry.set_text(&text);
+        imp.message.set_label(&form.help);
+        if form.single {
+            imp.value_entry.set_text(&form.initial);
             dialog.set_focus(Some(&*imp.value_entry));
         } else {
             dialog.show_values();
-            if editable {
+            if form.editable {
                 dialog.set_focus(Some(&*imp.add_entry));
             }
         }
         dialog
     }
 
-    fn line(&self) -> &AttributeLine {
-        self.imp().line.get().expect("set by new")
+    /// Reads the draft; it is there from `new` on.
+    fn with_draft<T>(&self, read: impl FnOnce(&ValueDraft) -> T) -> T {
+        read(self.imp().draft.borrow().as_ref().expect("set by new"))
+    }
+
+    /// Changes the draft. The borrow ends before any widget is touched: a field emptied
+    /// calls back.
+    fn change_draft<T>(&self, change: impl FnOnce(&mut ValueDraft) -> T) -> T {
+        change(self.imp().draft.borrow_mut().as_mut().expect("set by new"))
     }
 
     // --- Several values -----------------------------------------------------------------
@@ -673,30 +556,25 @@ impl AttributeDialog {
         while let Some(child) = imp.values_list.first_child() {
             imp.values_list.remove(&child);
         }
-        let line = self.line().clone();
-        let wanted = imp.wanted.borrow().clone();
-        for value in &wanted {
-            let text = av::show(line.description.as_ref(), &line.name, value, true);
+        let (rows, count) = self.with_draft(|d| (d.rows(), d.count_text()));
+        for value in &rows {
             let row = adw::ActionRow::builder()
-                .title(glib::markup_escape_text(&text).as_str())
+                .title(glib::markup_escape_text(&value.text).as_str())
                 .title_selectable(true)
                 .title_lines(6)
                 .build();
-            if !line.values.contains(value) {
+            if value.to_add {
                 row.set_subtitle(&tr("to add"));
             }
-            if line.editable() {
+            if let Some(label) = &value.remove_label {
                 let button = gtk::Button::builder()
                     .icon_name("list-remove-symbolic")
                     .valign(gtk::Align::Center)
                     .tooltip_text(tr("Remove this value"))
                     .build();
                 button.add_css_class("flat");
-                button.update_property(&[gtk::accessible::Property::Label(&fill(
-                    &tr("Remove {valeur}"),
-                    &[("valeur", &text)],
-                ))]);
-                let (weak, value) = (self.downgrade(), value.clone());
+                button.update_property(&[gtk::accessible::Property::Label(label)]);
+                let (weak, value) = (self.downgrade(), value.value.clone());
                 button.connect_clicked(move |_| {
                     if let Some(dialog) = weak.upgrade() {
                         dialog.remove(&value);
@@ -706,20 +584,8 @@ impl AttributeDialog {
             }
             imp.values_list.append(&row);
         }
-        let removed = line.values.iter().filter(|v| !wanted.contains(v)).count();
-        let n = wanted.len();
-        let mut text = fill(
-            &tr_n("{n} value", "{n} values", n as u64),
-            &[("n", &n.to_string())],
-        );
-        if removed > 0 {
-            text = fill(
-                &tr("{texte}, {r} to remove"),
-                &[("texte", &text), ("r", &removed.to_string())],
-            );
-        }
-        imp.values_count.set_label(&text);
-        if wanted.is_empty() {
+        imp.values_count.set_label(&count);
+        if rows.is_empty() {
             let empty = adw::ActionRow::builder().title(tr("No value")).build();
             empty.add_css_class("dim-label");
             imp.values_list.append(&empty);
@@ -729,38 +595,24 @@ impl AttributeDialog {
 
     /// `_retirer`.
     fn remove(&self, value: &[u8]) {
-        let imp = self.imp();
-        {
-            let mut wanted = imp.wanted.borrow_mut();
-            if let Some(i) = wanted.iter().position(|v| v == value) {
-                wanted.remove(i);
-            }
-        }
+        self.change_draft(|d| d.remove(value));
         self.show_values();
-        imp.add_entry.grab_focus();
+        self.imp().add_entry.grab_focus();
     }
 
     /// `add`.
     fn add(&self) {
         let imp = self.imp();
-        let Some(description) = self.line().description.clone() else {
-            return;
-        };
-        let value = match inputs::read_input(&description, &imp.add_entry.text()) {
-            Ok(value) => value,
-            Err(problem) => {
-                self.signal(&imp.add_entry, Some(&problem));
-                return;
+        let text = imp.add_entry.text();
+        match self.change_draft(|d| d.add(&text)) {
+            Ok(false) => {}
+            Ok(true) => {
+                imp.add_entry.set_text("");
+                self.show_values();
+                imp.add_entry.grab_focus();
             }
-        };
-        if imp.wanted.borrow().contains(&value) {
-            self.signal(&imp.add_entry, Some(&tr("This value is already there.")));
-            return;
+            Err(problem) => self.signal(&imp.add_entry, Some(&problem)),
         }
-        imp.wanted.borrow_mut().push(value);
-        imp.add_entry.set_text("");
-        self.show_values();
-        imp.add_entry.grab_focus();
     }
 
     // --- One value ----------------------------------------------------------------------
@@ -768,41 +620,25 @@ impl AttributeDialog {
     /// `entry_changed`.
     fn input_changed(&self) {
         let entry = self.imp().value_entry.get();
-        self.check(&entry, true);
+        self.check(&entry);
         self.update();
     }
 
-    /// The value read back from the input; message and error mark otherwise (`_verifier`).
-    fn check(&self, entry: &adw::EntryRow, empty_allowed: bool) -> Option<Vec<u8>> {
+    /// Checks the input as it is typed; message and error mark if it is refused
+    /// (`_verifier`).
+    fn check(&self, entry: &adw::EntryRow) {
         let text = entry.text();
-        let Some(description) = self.line().description.clone() else {
-            self.signal(entry, None);
-            return None;
-        };
-        if empty_allowed && text.trim().is_empty() {
-            self.signal(entry, None);
-            return None;
-        }
-        match inputs::read_input(&description, &text) {
-            Ok(value) => {
-                self.signal(entry, None);
-                Some(value)
-            }
-            Err(problem) => {
-                self.signal(entry, Some(&problem));
-                None
-            }
-        }
+        let problem = self.change_draft(|d| d.check(&text));
+        self.signal(entry, problem.as_deref());
     }
 
     /// `_signaler`.
     fn signal(&self, entry: &adw::EntryRow, problem: Option<&str>) {
         let imp = self.imp();
-        imp.invalid.set(problem.is_some());
         match problem {
             None => {
                 entry.remove_css_class("error");
-                imp.message.set_label(&av::input_help(self.line()));
+                imp.message.set_label(&self.with_draft(ValueDraft::help));
             }
             Some(problem) => {
                 entry.add_css_class("error");
@@ -812,33 +648,11 @@ impl AttributeDialog {
         self.update();
     }
 
-    /// Wanted value of an attribute of one value; None if the input is invalid
-    /// (`_voulues_unique`).
-    fn single_wanted(&self) -> Option<Vec<Vec<u8>>> {
-        let imp = self.imp();
-        let line = self.line();
-        let description = line.description.as_ref()?;
-        let text = imp.value_entry.text();
-        if text.trim().is_empty() {
-            return Some(Vec::new());
-        }
-        if text.trim() == imp.initial.borrow().trim() && !line.wanted.is_empty() {
-            return Some(line.wanted.clone()); // unchanged: the value read, byte for byte
-        }
-        inputs::read_input(description, &text).ok().map(|v| vec![v])
-    }
-
     /// `_actualiser`.
     fn update(&self) {
         let imp = self.imp();
-        let line = self.line();
-        let possible = if line.single() {
-            self.single_wanted()
-                .is_some_and(|wanted| wanted != line.wanted)
-        } else {
-            *imp.wanted.borrow() != line.wanted
-                && !(imp.invalid.get() && !imp.add_entry.text().trim().is_empty())
-        };
+        let (value, addition) = (imp.value_entry.text(), imp.add_entry.text());
+        let possible = self.with_draft(|d| d.confirmable(&value, &addition));
         imp.confirm_button.set_sensitive(possible);
     }
 
@@ -848,15 +662,12 @@ impl AttributeDialog {
         if !imp.confirm_button.is_sensitive() {
             return;
         }
-        let wanted = if self.line().single() {
-            self.single_wanted()
-        } else {
-            Some(imp.wanted.borrow().clone())
-        };
+        let value = imp.value_entry.text();
+        let (line, wanted) = self.with_draft(|d| (d.line().clone(), d.confirmed(&value)));
         let (Some(wanted), Some(give)) = (wanted, imp.give.get().cloned()) else {
             return;
         };
-        if let Some(problem) = give(self.line(), wanted) {
+        if let Some(problem) = give(&line, wanted) {
             imp.message.set_label(&problem);
             return;
         }
@@ -866,7 +677,7 @@ impl AttributeDialog {
     /// Types `text` and confirms (trials).
     pub fn trial_confirm(&self, text: &str) -> bool {
         let imp = self.imp();
-        if self.line().single() {
+        if self.with_draft(|d| d.line().single()) {
             imp.value_entry.set_text(text);
         } else {
             imp.add_entry.set_text(text);
@@ -886,7 +697,8 @@ mod classes_imp {
     use adw::subclass::prelude::*;
     use gtk::glib;
 
-    use crate::attribute_views::{AttributeLine, AuxiliaryClass};
+    use annuaire_views::attribute_editor::ClassesDraft;
+
     use crate::scope::TemplateScope;
 
     #[derive(Default, gtk::CompositeTemplate)]
@@ -898,8 +710,7 @@ mod classes_imp {
         pub list: TemplateChild<gtk::ListBox>,
         #[template_child]
         pub message: TemplateChild<gtk::Label>,
-        pub line: OnceCell<AttributeLine>,
-        pub classes: OnceCell<Vec<AuxiliaryClass>>,
+        pub draft: OnceCell<ClassesDraft>,
         pub give: OnceCell<super::Give>,
         pub boxes: RefCell<Vec<(String, gtk::CheckButton)>>,
     }
@@ -949,29 +760,22 @@ glib::wrapper! {
 }
 
 impl ClassesDialog {
-    fn new(line: AttributeLine, classes: Vec<AuxiliaryClass>, give: Give) -> Self {
+    fn new(draft: ClassesDraft, give: Give) -> Self {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
+        let classes = draft.rows();
         for class in &classes {
             let check = gtk::CheckButton::builder()
-                .active(class.wanted)
+                .active(class.ticked)
                 .valign(gtk::Align::Center)
                 .build();
             check.update_property(&[gtk::accessible::Property::Label(&class.name)]);
-            let mut details = vec![class.subtitle()];
-            if !class.mandatory.is_empty() {
-                details.push(fill(
-                    &tr("Mandatory: {liste}"),
-                    &[("liste", &class.mandatory.join(", "))],
-                ));
-            }
-            if let Some(reason) = &class.reason {
-                details.push(reason.clone());
+            if !class.changeable {
                 check.set_sensitive(false);
             }
             let row = adw::ActionRow::builder()
                 .title(&class.name)
-                .subtitle(glib::markup_escape_text(&details.join("\n")).as_str())
+                .subtitle(glib::markup_escape_text(&class.details).as_str())
                 .activatable_widget(&check)
                 .subtitle_lines(0)
                 .build();
@@ -987,66 +791,34 @@ impl ClassesDialog {
         }
         if classes.is_empty() {
             let empty = adw::ActionRow::builder()
-                .title(tr("No auxiliary class offered for this object."))
+                .title(ClassesDraft::empty_text())
                 .build();
             imp.list.append(&empty);
         }
-        let _ = imp.line.set(line);
-        let _ = imp.classes.set(classes);
+        let _ = imp.draft.set(draft);
         let _ = imp.give.set(give);
         dialog.changed();
         dialog
     }
 
-    fn edit(&self) -> AttributeEdit {
-        let imp = self.imp();
-        let chosen: HashSet<String> = imp
+    /// The names of the classes ticked.
+    fn chosen(&self) -> HashSet<String> {
+        self.imp()
             .boxes
             .borrow()
             .iter()
             .filter(|(_, c)| c.is_active())
             .map(|(n, _)| n.clone())
-            .collect();
-        let line = imp.line.get().expect("set by new");
-        av::classes_edit(
-            &line.values,
-            imp.classes.get().map(Vec::as_slice).unwrap_or_default(),
-            &chosen,
-        )
+            .collect()
     }
 
     /// `_change`.
     fn changed(&self) {
         let imp = self.imp();
-        let Some(line) = imp.line.get() else { return };
-        let wanted = self.edit().wanted;
-        imp.confirm_button.set_sensitive(wanted != line.wanted);
-        let text = |v: &Vec<u8>| String::from_utf8_lossy(v).into_owned();
-        let added: Vec<String> = wanted
-            .iter()
-            .filter(|v| !line.values.contains(v))
-            .map(text)
-            .collect();
-        let removed: Vec<String> = line
-            .values
-            .iter()
-            .filter(|v| !wanted.contains(v))
-            .map(text)
-            .collect();
-        let mut pieces = Vec::new();
-        if !added.is_empty() {
-            pieces.push(fill(
-                &tr("To add: {liste}"),
-                &[("liste", &added.join(", "))],
-            ));
-        }
-        if !removed.is_empty() {
-            pieces.push(fill(
-                &tr("To remove: {liste}"),
-                &[("liste", &removed.join(", "))],
-            ));
-        }
-        imp.message.set_label(&pieces.join(&tr("; ")));
+        let Some(draft) = imp.draft.get() else { return };
+        let summary = draft.summary(&self.chosen());
+        imp.confirm_button.set_sensitive(summary.confirmable);
+        imp.message.set_label(&summary.message);
     }
 
     /// Ticks or unticks `name`, then confirms (trials).
@@ -1071,10 +843,10 @@ impl ClassesDialog {
         if !imp.confirm_button.is_sensitive() {
             return;
         }
-        let (Some(line), Some(give)) = (imp.line.get(), imp.give.get().cloned()) else {
+        let (Some(draft), Some(give)) = (imp.draft.get(), imp.give.get().cloned()) else {
             return;
         };
-        if let Some(problem) = give(line, self.edit().wanted) {
+        if let Some(problem) = give(draft.line(), draft.edit(&self.chosen()).wanted) {
             imp.message.set_label(&problem);
             return;
         }

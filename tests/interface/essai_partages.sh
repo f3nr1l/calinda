@@ -33,6 +33,7 @@ case $ETAPES in
         ;;
 esac
 BUILD=${ANNUAIRE_BUILD:-$RACINE/build}
+. "$RACINE"/tests/interface/commun.sh
 
 if [ -z "${ESSAI_DANS_SESSION:-}" ]; then
     rm -rf "$O"; mkdir -p -m 700 "$O"/run "$O"/cache "$O"/etat "$O"/config/glib-2.0/settings
@@ -46,24 +47,14 @@ KF
         GDK_DEBUG=no-portals GIO_USE_VFS=local LANG=fr_FR.UTF-8 LC_ALL=fr_FR.UTF-8 \
         ESSAI_DANS_SESSION=1
     unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS AT_SPI_BUS_ADDRESS
-    # L'activation D-Bus du bus d'accessibilité échoue sous dbus-run-session (EACCES) : il
-    # est lancé à la main, avec son registre (ADR 0019 § 7).
-    exec dbus-run-session -- bash -c '
-        /usr/libexec/at-spi-bus-launcher --launch-immediately >"$1"/atspi.log 2>&1 &
-        sleep 1; /usr/libexec/at-spi2-registryd >>"$1"/atspi.log 2>&1 &
-        mutter --headless --no-x11 --wayland-display=essai-partages \
-            --virtual-monitor 1600x1000 >"$1"/mutter.log 2>&1 &
-        sleep 2; export WAYLAND_DISPLAY=essai-partages; exec "$0" "$1" "$2" "$3"
-    ' "$0" "$O" "$ETAPES" "$AUDIT"
+    entrer_en_session "$0" "$O" "$ETAPES" "$AUDIT"
 fi
 
 if [ -n "${ANNUAIRE_BINAIRE:-}" ]; then
     ANNUAIRE_ESSAI_PARTAGES="$ETAPES" "$ANNUAIRE_BINAIRE" >"$O"/app.log 2>&1 &
-    MOTIF="^$ANNUAIRE_BINAIRE$"
 else
     ANNUAIRE_ESSAI_PARTAGES="$ETAPES" meson devenv -C "$BUILD" \
         "$BUILD"/rust/annuaire-app/calinda >"$O"/app.log 2>&1 &
-    MOTIF="$BUILD/rust/annuaire-app/calinda$"
 fi
 # Au plus 15 minutes ; une étape inconnue, un élément introuvable ou une panique arrêtent tôt.
 for _ in $(seq 900); do
@@ -71,7 +62,7 @@ for _ in $(seq 900); do
     grep -q "essai partages fin\|étape inconnue\|introuvable\|panicked" "$O"/app.log && break
 done
 sleep 1
-PID=$(pgrep -n -f "$MOTIF")
+PID=$(pid_appli)
 if [ -n "$AUDIT" ] && [ -n "$PID" ]; then
     python3 "$RACINE"/tests/interface/arbre_atspi.py releve "$PID" "$O/releve.txt" \
         2>>"$O"/releve.log
@@ -82,6 +73,5 @@ if [ -n "$AUDIT" ] && [ -n "$PID" ]; then
 fi
 [ -n "$PID" ] && kill "$PID" 2>/dev/null
 sleep 1
-# Ancré au début : le motif figure aussi dans la ligne de commande de dbus-run-session.
-pkill -f "^mutter --headless --no-x11 --wayland-display=essai-partages"
+quitter_session "$O"
 grep "^essai\|panicked\|CRITICAL" "$O"/app.log

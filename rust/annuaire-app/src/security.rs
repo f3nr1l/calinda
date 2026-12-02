@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 René Onier
 
 //! « Security » tab of the sheet (J4.2, `annuaire.ui.securite`), in reading (R4.5c):
-//! structure in `securite.blp`, texts in `security_views`. The tab reads nothing until it
+//! structure in `securite.blp`, texts in `security_views`, state and content of the page in
+//! `annuaire_views::security_model`. The tab reads nothing until it
 //! is shown: `load` reads the descriptor (`Source::security`, on the DC) and the nomenclature
 //! (`Source::nomenclature`, once per source), at the same time. A delegation, a permission or
 //! an entry is removed from its row; the delegation wizard and the entries typed in SDDL are
@@ -13,24 +14,21 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use annuaire_codecs::sd::Ace;
 use annuaire_core::actions;
 use annuaire_core::cache::Source;
-use annuaire_core::security::{Nomenclature, SecurityReading};
+use annuaire_views::security_model::{self as model, Page, Received, Removal, Row};
 use gtk::{gio, glib};
 
 use crate::delegation::{self, AceDialog, DelegationDialog};
-use crate::errors;
-use crate::i18n::{fill, tr};
-use crate::security_views::{self as sv, AceLine, RightLine, Section};
+use crate::security_views::Section;
 
 mod imp {
-    use std::cell::{Cell, OnceCell, RefCell};
+    use std::cell::{OnceCell, RefCell};
     use std::sync::Arc;
 
     use adw::subclass::prelude::*;
     use annuaire_core::cache::Source;
-    use annuaire_core::security::{Nomenclature, SecurityReading};
+    use annuaire_views::security_model::Tab;
     use gtk::glib;
 
     use crate::scope::TemplateScope;
@@ -78,10 +76,8 @@ mod imp {
         pub aces_list: TemplateChild<gtk::ListBox>,
         pub source: OnceCell<Arc<dyn Source>>,
         pub dn: OnceCell<String>,
-        pub up_to_date: Cell<bool>,
-        pub generation: Cell<u64>,
-        /// What is shown: for the writes.
-        pub shown: RefCell<Option<(SecurityReading, Option<Arc<Nomenclature>>)>>,
+        /// The reading in progress and what is shown: for the writes.
+        pub tab: RefCell<Tab>,
     }
 
     impl std::fmt::Debug for SecurityPage {
@@ -102,7 +98,7 @@ mod imp {
             klass.bind_template();
             klass.set_template_scope(&TemplateScope::new::<super::SecurityPage>(&[
                 ("reload", |p, _| {
-                    p.imp().up_to_date.set(false);
+                    p.imp().tab.borrow_mut().invalidate();
                     p.load();
                     None
                 }),
@@ -162,7 +158,7 @@ impl SecurityPage {
 
     /// The next presentation reads again (« Read again » of the sheet) (`invalider`).
     pub fn invalidate(&self) {
-        self.imp().up_to_date.set(false);
+        self.imp().tab.borrow_mut().invalidate();
     }
 
     /// Reads and shows the security of the object, unless it is already done and up to date
@@ -172,45 +168,33 @@ impl SecurityPage {
         let Some(source) = imp.source.get().cloned() else {
             return;
         };
-        if imp.up_to_date.replace(true) {
+        let Some(generation) = imp.tab.borrow_mut().start_reading() else {
             return;
-        }
-        let generation = imp.generation.get() + 1;
-        imp.generation.set(generation);
+        };
         imp.state.set_visible_child_name("chargement");
         let dn = imp.dn.get().cloned().unwrap_or_default();
         let weak = self.downgrade();
         glib::spawn_future_local(async move {
-            let (for_reading, for_names, asked) = (source.clone(), source.clone(), dn.clone());
-            let reading = gio::spawn_blocking(move || for_reading.security(&asked));
-            let nomenclature = gio::spawn_blocking(move || for_names.nomenclature());
-            let (reading, nomenclature) = (reading.await, nomenclature.await);
+            let (reader, asked) = (source.clone(), dn.clone());
+            let read = gio::spawn_blocking(move || model::read(&reader, &asked)).await;
             let Some(page) = weak.upgrade() else { return };
             let imp = page.imp();
-            if imp.generation.get() != generation {
-                return;
-            }
-            let Ok(reading) = reading else { return };
-            // Without nomenclature, GUIDs and SIDs are not named, but the tab stays useful.
-            let nomenclature = nomenclature.ok().and_then(Result::ok);
-            match reading {
-                Ok(Some(reading)) => {
-                    page.show_reading(&reading, nomenclature.as_deref());
-                    *page.imp().shown.borrow_mut() = Some((reading, nomenclature));
+            let received =
+                imp.tab
+                    .borrow_mut()
+                    .received(generation, read.ok(), &dn, &source.profile().domain);
+            match received {
+                Received::Ignored => {}
+                Received::Read => {
+                    let shown = imp.tab.borrow().page(page.read_only());
+                    if let Some(shown) = shown {
+                        page.show_page(&shown);
+                    }
                 }
-                Ok(None) => {
-                    imp.up_to_date.set(false);
-                    imp.error.set_title(&tr("This object no longer exists."));
+                Received::Failed { title, detail } => {
+                    imp.error.set_title(&title);
                     imp.error
-                        .set_description(Some(&glib::markup_escape_text(&dn)));
-                    imp.state.set_visible_child_name("erreur");
-                }
-                Err(failure) => {
-                    imp.up_to_date.set(false);
-                    let problem = errors::failure_problem(&failure, &source.profile().domain);
-                    imp.error.set_title(&problem.message);
-                    imp.error
-                        .set_description(Some(&glib::markup_escape_text(&problem.detail)));
+                        .set_description(Some(&glib::markup_escape_text(&detail)));
                     imp.state.set_visible_child_name("erreur");
                 }
             }
@@ -225,81 +209,65 @@ impl SecurityPage {
     }
 
     /// Remove button of a row (`_bouton_retirer`).
-    fn remove_button(&self, aces: Vec<Ace>, what: String, name: String) -> gtk::Button {
+    fn remove_button(&self, removal: &Removal) -> gtk::Button {
         let button = gtk::Button::builder()
             .icon_name("list-remove-symbolic")
             .valign(gtk::Align::Center)
-            .tooltip_text(&what)
+            .tooltip_text(&removal.what)
             .build();
         button.add_css_class("flat");
-        button.update_property(&[gtk::accessible::Property::Label(&fill(
-            &tr("{quoi}: {nom}"),
-            &[("quoi", &what), ("nom", &name)],
-        ))]);
-        let weak = self.downgrade();
+        button.update_property(&[gtk::accessible::Property::Label(&removal.label())]);
+        let (weak, removal) = (self.downgrade(), removal.clone());
         button.connect_clicked(move |_| {
             if let Some(page) = weak.upgrade() {
-                page.remove(aces.clone(), what.clone(), name.clone());
+                page.remove(removal.clone());
             }
         });
         button
     }
 
     /// `_ligne_droit`.
-    fn right_row(&self, line: &RightLine) -> adw::ActionRow {
+    fn right_row(&self, line: &Row) -> adw::ActionRow {
         let row = adw::ActionRow::builder()
-            .title(glib::markup_escape_text(&line.text).as_str())
-            .subtitle(glib::markup_escape_text(&line.detail).as_str())
+            .title(glib::markup_escape_text(&line.title).as_str())
+            .subtitle(glib::markup_escape_text(&line.subtitle).as_str())
             .title_lines(0)
             .subtitle_lines(2)
             .build();
-        if line.removable && !self.read_only() {
-            let what = if line.delegation.is_empty() {
-                tr("Remove the permission")
-            } else {
-                tr("Remove the delegation")
-            };
-            row.add_suffix(&self.remove_button(line.aces.clone(), what, line.text.clone()));
+        if let Some(removal) = &line.removal {
+            row.add_suffix(&self.remove_button(removal));
         }
         row
     }
 
     /// `_ligne_ace`.
-    fn ace_row(&self, line: &AceLine) -> adw::ActionRow {
+    fn ace_row(&self, line: &Row) -> adw::ActionRow {
         let row = adw::ActionRow::builder()
-            .title(glib::markup_escape_text(&line.sddl).as_str())
-            .subtitle(glib::markup_escape_text(&format!("{} {}.", line.text, line.detail)).as_str())
+            .title(glib::markup_escape_text(&line.title).as_str())
+            .subtitle(glib::markup_escape_text(&line.subtitle).as_str())
             .title_lines(0)
             .subtitle_lines(0)
             .title_selectable(true)
             .build();
-        if line.removable && !self.read_only() {
-            row.add_suffix(&self.remove_button(
-                vec![line.ace.clone()],
-                tr("Remove this entry"),
-                line.sddl.clone(),
-            ));
+        if let Some(removal) = &line.removal {
+            row.add_suffix(&self.remove_button(removal));
         }
         row
     }
 
     /// `afficher`.
-    fn show_reading(&self, reading: &SecurityReading, nomenclature: Option<&Nomenclature>) {
+    fn show_page(&self, page: &Page) {
         let imp = self.imp();
-        let (name, sid) = sv::owner(reading);
         imp.owner_row
-            .set_subtitle(&glib::markup_escape_text(&if sid.is_empty() {
-                name
-            } else {
-                format!("{name} · {sid}")
-            }));
-        imp.audit_row.set_subtitle(&sv::sacl_state(reading));
-        let view = sv::sections(reading, nomenclature);
-        imp.no_effect_row.set_visible(view.without_effect > 0);
-        imp.no_effect_row.set_subtitle(&fill(
-            &tr("{n} inheritable permission(s) do not apply to this object (inherit only, or restricted to another class): see “ACEs and SDDL”."),
-            &[("n", &view.without_effect.to_string())],
-        ));
+            .set_subtitle(&glib::markup_escape_text(&page.owner));
+        imp.audit_row.set_subtitle(&page.audit);
+        imp.no_effect_row.set_visible(page.without_effect.is_some());
+        imp.no_effect_row.set_subtitle(
+            &page
+                .without_effect
+                .clone()
+                .unwrap_or_else(|| model::without_effect_text(0)),
+        );
         let lists = [
             (Section::Deny, &*imp.deny_group, &*imp.deny_list),
             (
@@ -319,25 +287,21 @@ impl SecurityPage {
             empty(list);
             group.set_visible(false);
         }
-        for section in &view.sections {
-            let Some((_, group, list)) = lists.iter().find(|(s, _, _)| *s == section.section)
-            else {
+        for (section, rows) in &page.sections {
+            let Some((_, group, list)) = lists.iter().find(|(s, _, _)| s == section) else {
                 continue;
             };
-            group.set_visible(!section.lines.is_empty());
-            for line in &section.lines {
+            group.set_visible(!rows.is_empty());
+            for line in rows {
                 list.append(&self.right_row(line));
             }
         }
-        imp.delegate_button
-            .set_visible(sv::can_delegate(&reading.classes) && !self.read_only());
-        imp.add_ace_button.set_visible(!self.read_only());
-        let domain = nomenclature.and_then(|n| n.domain_sid);
-        let text = sv::descriptor_sddl(&reading.descriptor, domain.as_ref());
-        imp.sddl.set_label(&text);
+        imp.delegate_button.set_visible(page.delegable);
+        imp.add_ace_button.set_visible(page.writable);
+        imp.sddl.set_label(&page.sddl);
         empty(&imp.aces_list);
-        for line in sv::ace_lines(reading, nomenclature) {
-            imp.aces_list.append(&self.ace_row(&line));
+        for line in &page.entries {
+            imp.aces_list.append(&self.ace_row(line));
         }
         imp.state.set_visible_child_name("contenu");
     }
@@ -345,35 +309,26 @@ impl SecurityPage {
     // --- Writes ---------------------------------------------------------------------------
 
     /// `_retirer`.
-    fn remove(&self, aces: Vec<Ace>, what: String, name: String) {
-        let Some(dn) = self
-            .imp()
-            .shown
-            .borrow()
-            .as_ref()
-            .map(|(r, _)| r.dn.clone())
-        else {
+    fn remove(&self, removal: Removal) {
+        let Some(dn) = self.imp().tab.borrow().dn().map(str::to_owned) else {
             return;
         };
         let weak = self.downgrade();
+        let aces = removal.aces.clone();
         delegation::prepare(
             self,
             &dn,
-            tr("Cannot remove"),
+            Removal::error_title(),
             move |object| actions::remove_aces(object, &aces),
             move |changeset| {
                 let (Some(page), Some(changeset)) = (weak.upgrade(), changeset) else {
                     return;
                 };
-                let remarks = vec![
-                    fill(&tr("{quoi}: {nom}"), &[("quoi", &what), ("nom", &name)]),
-                    sv::undo_remark(),
-                ];
                 let after = page.downgrade();
                 delegation::propose(
                     &page,
                     changeset,
-                    remarks,
+                    removal.remarks(),
                     Rc::new(move |_| {
                         if let Some(page) = after.upgrade() {
                             page.written();
@@ -396,7 +351,7 @@ impl SecurityPage {
     /// `delegate`.
     fn delegate(&self) -> Option<DelegationDialog> {
         let imp = self.imp();
-        let (reading, nomenclature) = imp.shown.borrow().clone()?;
+        let (reading, nomenclature) = imp.tab.borrow().shown().cloned()?;
         let source = imp.source.get()?.clone();
         let dialog = DelegationDialog::new(source, reading, nomenclature, self.after_write());
         dialog.present(Some(self));
@@ -405,7 +360,7 @@ impl SecurityPage {
 
     /// `add_ace`.
     fn add_ace(&self) -> Option<AceDialog> {
-        let (reading, nomenclature) = self.imp().shown.borrow().clone()?;
+        let (reading, nomenclature) = self.imp().tab.borrow().shown().cloned()?;
         let dialog = AceDialog::new(reading, nomenclature, self.after_write());
         dialog.present(Some(self));
         Some(dialog)
@@ -413,7 +368,7 @@ impl SecurityPage {
 
     /// `_ecrit`: the tab reads again.
     fn written(&self) {
-        self.imp().up_to_date.set(false);
+        self.imp().tab.borrow_mut().invalidate();
         self.load();
     }
 

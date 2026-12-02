@@ -15,27 +15,24 @@ use futures_util::StreamExt;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
-use annuaire_core::cache::{self, Source, SyncPhase, SyncState};
+use annuaire_core::cache::{self, Source, SyncState};
 use annuaire_core::profile::Profile;
 use annuaire_core::source::Item;
-use annuaire_core::store::raw_parent;
 use annuaire_core::sync::SYNC_INTERVAL;
+use annuaire_views::domain_model::{
+    self as dm, ContentsEnd, OpeningFailure, RereadChange, RereadPlan, Slot, SyncStep,
+};
 use gtk::{gio, glib};
 
 use super::{Content, Window};
 use crate::errors::{self, Problem};
 use crate::feed::Feed;
-use crate::i18n::{fill, tr};
 use crate::objects::{Children, Node, Row};
 use crate::texts;
 use crate::views::{self, Change, SortOrder};
 
 /// Columns that the user shows or hides (`colonnes` key), with the name always shown and the
 /// location shown for searches only.
-/// Beyond this number of rows touched by a write, the table is rebuilt at once rather than
-/// row by row (`RELECTURE_SUR_PLACE`).
-const REREAD_IN_PLACE: usize = 50;
-
 const OPTIONAL_COLUMNS: [&str; 8] = [
     "type",
     "identifiant",
@@ -170,37 +167,32 @@ impl Window {
     }
 
     fn opening_failed(&self, profile: &Profile, problem: &Problem) {
-        if problem.ticket {
-            let again = profile.clone();
-            self.ask_ticket_then(
-                Some(profile),
-                Some(Box::new(move |window: &Window| {
-                    window.open_domain(again.clone())
-                })),
-            );
-            return;
-        }
-        self.report(
-            problem,
-            &fill(
-                &tr("Cannot connect to {domaine}"),
-                &[("domaine", &profile.domain)],
-            ),
-        );
-        if problem.kerberos {
-            self.imp().home.refresh_ticket();
+        match dm::opening_failure(problem, &profile.domain) {
+            OpeningFailure::AskTicket => {
+                let again = profile.clone();
+                self.ask_ticket_then(
+                    Some(profile),
+                    Some(Box::new(move |window: &Window| {
+                        window.open_domain(again.clone())
+                    })),
+                );
+            }
+            OpeningFailure::Report {
+                title,
+                refresh_ticket,
+            } => {
+                self.report(problem, &title);
+                if refresh_ticket {
+                    self.imp().home.refresh_ticket();
+                }
+            }
         }
     }
 
     /// A blocking error: a dialog with the message and the technical detail (`signaler`).
     pub(crate) fn report(&self, problem: &Problem, title: &str) {
-        let body = if problem.detail.is_empty() {
-            problem.message.clone()
-        } else {
-            format!("{}\n\n{}", problem.message, problem.detail)
-        };
-        let alert = adw::AlertDialog::new(Some(title), Some(&body));
-        alert.add_response("fermer", &tr("Close"));
+        let alert = adw::AlertDialog::new(Some(title), Some(&dm::report_body(problem)));
+        alert.add_response("fermer", &dm::close_label());
         alert.present(Some(self));
     }
 
@@ -275,12 +267,7 @@ impl Window {
             .map(|p| p.domain.clone())
             .unwrap_or_default();
         let state = imp.sync_state.borrow();
-        let error = state
-            .as_ref()
-            .and_then(|s| s.error.as_deref())
-            .map(|e| errors::sync_message(e, &domain))
-            .unwrap_or_default();
-        let (text, tooltip) = texts::describe_copy(imp.shown_date.get(), state.as_ref(), &error);
+        let (text, tooltip) = dm::copy_status(imp.shown_date.get(), state.as_ref(), &domain);
         imp.freshness.set_label(&text);
         imp.freshness
             .set_tooltip_text((!tooltip.is_empty()).then_some(tooltip.as_str()));
@@ -295,34 +282,27 @@ impl Window {
         if !current.is_some_and(|c| std::ptr::addr_eq(Arc::as_ptr(&c), Arc::as_ptr(source))) {
             return; // domain closed meanwhile
         }
-        let shown = imp.shown_date.get().is_some();
-        let (complete, changes) = (state.complete, state.changes.clone());
-        let up_to_date = state.phase == SyncPhase::UpToDate && state.date.is_some();
-        let date = state.date;
+        let step = dm::sync_step(&state, imp.shown_date.get().is_some());
         *imp.sync_state.borrow_mut() = Some(state);
-        if up_to_date {
-            if complete {
+        match step {
+            SyncStep::Nothing => {}
+            SyncStep::ReloadAll => {
                 // Copy made anew: everything is read again, from it.
                 self.reload_tree(None);
                 self.read_again();
-            } else if let (Some(changes), true) = (changes, shown) {
+            }
+            SyncStep::Delta {
+                date,
+                changes,
+                parents,
+            } => {
                 imp.shown_date.set(date);
                 self.apply_delta(source, &changes);
-                // The levels of the tree where an object appeared, left or moved.
-                let parents: HashSet<String> = changes
-                    .objects
-                    .values()
-                    .filter(|(before, after)| before != after)
-                    .flat_map(|(before, after)| [before, after])
-                    .flatten()
-                    .map(|dn| raw_parent(dn))
-                    .collect();
                 if !parents.is_empty() {
                     self.reload_tree(Some(&parents));
                 }
-            } else if shown {
-                imp.shown_date.set(date);
             }
+            SyncStep::Dated(date) => imp.shown_date.set(date),
         }
         self.show_copy();
     }
@@ -335,20 +315,18 @@ impl Window {
         glib::spawn_future_local(async move {
             let read = gio::spawn_blocking(move || source.delta_reread(&changes)).await;
             let Some(window) = weak.upgrade() else { return };
-            let Ok(Some(reread)) = read else {
-                window.read_again();
-                return;
-            };
+            let reread = read.ok().flatten();
             let search = window
                 .imp()
                 .content
                 .borrow()
                 .as_ref()
                 .is_some_and(|c| c.search);
-            if search && !reread.appeared.is_empty() {
-                window.read_again();
-            } else {
-                window.apply_reread(&reread);
+            match reread {
+                Some(reread) if !dm::delta_needs_reading(Some(&reread), search) => {
+                    window.apply_reread(&reread);
+                }
+                _ => window.read_again(),
             }
         });
     }
@@ -580,11 +558,7 @@ impl Window {
         imp.content_title.set_title(&content.title);
         imp.content_page.set_title(&content.title);
         imp.location_column.set_visible(content.search);
-        imp.empty_page.set_title(&if content.search {
-            tr("No results")
-        } else {
-            tr("Empty container")
-        });
+        imp.empty_page.set_title(&dm::empty_title(content.search));
         imp.content_stack.set_visible_child_name("table");
         imp.loading.set_spinning(true);
         let domain = source.profile().domain.clone();
@@ -659,18 +633,7 @@ impl Window {
         if !imp.reread_ids.borrow_mut().insert(report.id.clone()) {
             return; // already read again (the toast and the sheet both ask)
         }
-        let mut parents: HashSet<String> = HashSet::new();
-        let rollback = report.rollback.iter().flat_map(|c| c.operations.iter());
-        for op in report.changeset.operations.iter().chain(rollback) {
-            parents.insert(raw_parent(op.dn()));
-            if let annuaire_core::changes::Operation::Rename {
-                parent: Some(parent),
-                ..
-            } = op
-            {
-                parents.insert(parent.to_lowercase());
-            }
-        }
+        let parents = dm::written_parents(report);
         let touched = annuaire_core::reread::touched(report);
         let (connection, weak) = (context.connection.clone(), self.downgrade());
         glib::spawn_future_local(async move {
@@ -694,10 +657,7 @@ impl Window {
                     if std::env::var_os("ANNUAIRE_ESSAI_ETAPES").is_some() {
                         eprintln!("essai relecture impossible : {}", problem.message);
                     }
-                    window.toast(&fill(
-                        &tr("Cannot read again on the write DC ({message}): list read again."),
-                        &[("message", &problem.message)],
-                    ));
+                    window.toast(&dm::reread_failed_notice(&problem.message));
                     window.read_again();
                 }
                 Err(_) => window.read_again(),
@@ -745,64 +705,42 @@ impl Window {
             .filter_map(|i| imp.selection.item(i).and_downcast::<Row>())
             .map(|r| r.view().dn.clone())
             .collect();
-        let read_again = |old: Option<&Row>, item: &Item| -> Row {
-            let mut view = views::row_from_item(item);
-            if let (true, Some(old)) = (content.keep_activity, old) {
-                view.activity_sort = old.view().activity_sort;
-            }
-            Row::new(view)
+        let plan = {
+            let views: Vec<_> = rows.iter().map(Row::view).collect();
+            dm::plan_reread(
+                &views,
+                &chosen,
+                &update,
+                content.keep_activity,
+                &mut imp.keys.borrow_mut(),
+            )
         };
-        let new: Vec<(usize, Row)> = update
-            .replace
-            .iter()
-            .map(|(p, item)| (*p, read_again(rows.get(*p), item)))
-            .collect();
-        let added: Vec<Row> = update.add.iter().map(|i| read_again(None, i)).collect();
-        let mut reselect: HashSet<String> = new
-            .iter()
-            .filter(|(p, _)| rows.get(*p).is_some_and(|r| chosen.contains(&r.view().dn)))
-            .map(|(_, r)| r.view().dn.clone())
-            .collect();
-        let mut leaving: Vec<usize> = update
-            .remove
-            .iter()
-            .copied()
-            .chain(new.iter().map(|(p, _)| *p))
-            .collect();
-        leaving.sort_unstable();
-        leaving.dedup();
-        if leaving.len() + added.len() <= REREAD_IN_PLACE {
-            let mut keys = imp.keys.borrow_mut();
-            for &position in leaving.iter().rev() {
-                imp.content_store
-                    .remove(u32::try_from(position).unwrap_or(u32::MAX));
-                keys.remove(position);
+        let Some(RereadPlan { change, reselect }) = plan else {
+            return;
+        };
+        match change {
+            RereadChange::InPlace { remove, insert } => {
+                for position in remove {
+                    imp.content_store
+                        .remove(u32::try_from(position).unwrap_or(u32::MAX));
+                }
+                for (position, view) in insert {
+                    imp.content_store
+                        .insert(u32::try_from(position).unwrap_or(u32::MAX), &Row::new(view));
+                }
             }
-            for row in new.iter().map(|(_, r)| r).chain(&added) {
-                let position = keys.insert(row.view());
+            RereadChange::Rebuild(slots) => {
+                let sorted: Vec<glib::Object> = slots
+                    .into_iter()
+                    .filter_map(|slot| match slot {
+                        Slot::Kept(position) => rows.get(position).cloned(),
+                        Slot::New(view) => Some(Row::new(*view)),
+                    })
+                    .map(Row::upcast)
+                    .collect();
                 imp.content_store
-                    .insert(u32::try_from(position).unwrap_or(u32::MAX), row);
+                    .splice(0, imp.content_store.n_items(), &sorted);
             }
-        } else {
-            // Many rows (a batch disabled): one « items-changed » and one sort.
-            reselect.extend(chosen);
-            let replaced: std::collections::HashMap<usize, Row> = new.into_iter().collect();
-            let mut all: Vec<Row> = rows
-                .iter()
-                .enumerate()
-                .filter(|(p, _)| !update.remove.contains(p))
-                .map(|(p, r)| replaced.get(&p).cloned().unwrap_or_else(|| r.clone()))
-                .collect();
-            all.extend(added);
-            let views: Vec<_> = all.iter().map(Row::view).collect();
-            let order = imp.keys.borrow().order.clone();
-            let ranks = imp.keys.borrow_mut().sort(&views, order);
-            let sorted: Vec<glib::Object> = ranks
-                .into_iter()
-                .filter_map(|i| all.get(i).map(|r| r.clone().upcast()))
-                .collect();
-            imp.content_store
-                .splice(0, imp.content_store.n_items(), &sorted);
         }
         if !reselect.is_empty() {
             self.reselect(reselect);
@@ -862,18 +800,15 @@ impl Window {
         imp.loading.set_spinning(false);
         self.count();
         let empty = imp.content_store.n_items() == 0;
-        match problem {
-            None if empty => imp.content_stack.set_visible_child_name("vide"),
-            None => {}
-            Some(problem) if empty => {
-                imp.content_error.set_title(&problem.message);
-                imp.content_error.set_description(Some(&problem.detail));
+        match dm::contents_end(problem.as_ref(), empty) {
+            ContentsEnd::Empty => imp.content_stack.set_visible_child_name("vide"),
+            ContentsEnd::Done => {}
+            ContentsEnd::Error { title, detail } => {
+                imp.content_error.set_title(&title);
+                imp.content_error.set_description(Some(&detail));
                 imp.content_stack.set_visible_child_name("erreur");
             }
-            Some(problem) => self.toast(&fill(
-                &tr("Incomplete list: {message}"),
-                &[("message", &problem.message)],
-            )),
+            ContentsEnd::Incomplete(notice) => self.toast(&notice),
         }
     }
 

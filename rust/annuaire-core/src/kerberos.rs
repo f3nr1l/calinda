@@ -8,9 +8,10 @@
 
 use std::time::{Duration, SystemTime};
 
-use libgssapi::credential::{Cred, CredUsage};
+use libgssapi::credential::{Cred, CredUsage, principal_of_realm};
+use libgssapi::error::Error as GssError;
 use libgssapi::name::Name;
-use libgssapi::oid::GSS_NT_KRB5_PRINCIPAL;
+use libgssapi::oid::{GSS_MECH_KRB5, GSS_NT_KRB5_PRINCIPAL, OidSet};
 
 use crate::profile::valid_dns_name;
 
@@ -53,6 +54,34 @@ pub fn read_ticket(principal: Option<&str>) -> Option<Ticket> {
     let remaining = cred.lifetime().ok()?;
     let found = cred.name().ok()?.to_string();
     ticket_from(found, remaining, SystemTime::now())
+}
+
+/// The ticket that opens `domain`: the default one of the cache if it is of its realm, else
+/// the one of that realm that the collection holds besides (macOS, see [`credential`]).
+pub fn read_ticket_for(domain: &str) -> Option<Ticket> {
+    read_ticket(None)
+        .filter(|ticket| ticket.valid_for(domain))
+        .or_else(|| {
+            let principal = principal_of_realm(&realm_of_domain(domain))?;
+            read_ticket(Some(&principal))
+        })
+}
+
+/// The Kerberos credential that opens the services of `realm` (LDAP, SMB, DCE/RPC): the
+/// default one of the cache where the library chooses by the realm of the service (MIT), the
+/// one of the realm where it does not (macOS, with tickets of several realms in the
+/// collection: Ticket Viewer, or two domains open at once).
+pub(crate) fn credential(realm: &str) -> Result<Cred, GssError> {
+    let mut mechs = OidSet::new()?;
+    mechs.add(&GSS_MECH_KRB5)?;
+    let name = match principal_of_realm(realm) {
+        Some(principal) => Some(Name::new(
+            principal.as_bytes(),
+            Some(&GSS_NT_KRB5_PRINCIPAL),
+        )?),
+        None => None,
+    };
+    Cred::acquire(name.as_ref(), None, CredUsage::Initiate, Some(&mechs))
 }
 
 /// Why a typed account cannot be a principal (`principal_depuis_saisie`).
@@ -125,7 +154,8 @@ pub struct TicketError {
     pub detail: String,
 }
 
-/// Fragments (in lower case) of the messages of MIT krb5, seen against the KDC of Samba.
+/// Fragments (in lower case) of the messages of MIT krb5, seen against the KDC of Samba; those
+/// of the Heimdal of macOS (GSS.framework), seen against a Windows KDC, are sorted with them.
 const PASSWORD_REFUSED: [&str; 3] = [
     "preauthentication failed",
     "password incorrect",
@@ -138,7 +168,7 @@ pub fn sort_gss_error(detail: &str) -> TicketErrorKind {
     let has = |fragments: &[&str]| fragments.iter().any(|f| low.contains(f));
     if has(&PASSWORD_REFUSED) {
         TicketErrorKind::PasswordRefused
-    } else if has(&["not found in kerberos database"]) {
+    } else if has(&["not found in kerberos database", ") unknown"]) {
         TicketErrorKind::UnknownAccount
     } else if has(&["password has expired"]) {
         TicketErrorKind::PasswordExpired
@@ -149,6 +179,7 @@ pub fn sort_gss_error(detail: &str) -> TicketErrorKind {
     } else if has(&[
         "cannot find kdc",
         "cannot contact any kdc",
+        "unable to reach any kdc",
         "network address",
     ]) {
         TicketErrorKind::NoKdc
@@ -162,15 +193,17 @@ pub fn sort_gss_error(detail: &str) -> TicketErrorKind {
 /// overwritten with zeros as soon as GSSAPI has read it, whether the call succeeds or not.
 pub fn obtain_ticket(principal: &str, password: &mut Vec<u8>) -> Result<Ticket, TicketError> {
     let acquired = (|| {
-        let name = Name::new(principal.as_bytes(), Some(&GSS_NT_KRB5_PRINCIPAL))?;
+        let name =
+            Name::new(principal.as_bytes(), Some(&GSS_NT_KRB5_PRINCIPAL)).map_err(|e| (e, None))?;
         let text = std::str::from_utf8(password).unwrap_or("");
-        Cred::acquire_with_password(Some(&name), text, None, CredUsage::Initiate, None)
+        Cred::acquire_initial(&name, text)
     })();
     password.fill(0);
     std::hint::black_box(&password);
     password.clear();
-    let cred = acquired.map_err(|e| {
-        let detail = e.to_string();
+    // GSS.framework says the reason apart from the status codes (macOS).
+    let cred = acquired.map_err(|(e, reason)| {
+        let detail = reason.unwrap_or_else(|| e.to_string());
         TicketError {
             kind: sort_gss_error(&detail),
             detail,
@@ -289,6 +322,24 @@ mod tests {
                 TicketErrorKind::NoKdc,
             ),
             ("something else", TicketErrorKind::Other),
+            // Messages of GSS.framework (macOS 27), seen against Windows Server 2025 and, for
+            // the expired password, Samba 4.22.
+            (
+                "The operation couldn’t be completed. (org.h5l.GSS error 851968 - Password has expired)",
+                TicketErrorKind::PasswordExpired,
+            ),
+            (
+                "The operation couldn’t be completed. (org.h5l.GSS error 851968 - Preauthentication failed)",
+                TicketErrorKind::PasswordRefused,
+            ),
+            (
+                "The operation couldn’t be completed. (org.h5l.GSS error 851968 - Client (x@WIN.TEST) unknown)",
+                TicketErrorKind::UnknownAccount,
+            ),
+            (
+                "The operation couldn’t be completed. (org.h5l.GSS error 851968 - unable to reach any KDC in realm NULLE.PART, tried 0 KDCs)",
+                TicketErrorKind::NoKdc,
+            ),
         ];
         for (detail, kind) in cases {
             assert_eq!(sort_gss_error(detail), kind, "{detail}");

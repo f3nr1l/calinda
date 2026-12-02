@@ -2,11 +2,11 @@
 // SPDX-FileCopyrightText: 2026 René Onier
 
 //! « Password Policies » window (ADR 0014 § 6, `annuaire.ui.pso`) and dialog of a
-//! fine-grained password policy. Structures in `pso.blp` and `dialogue-pso.blp`; texts in
-//! `pso_views`, changesets in `annuaire_core::pso`. A window apart, as « Group Policy » and
-//! « DNS »: a PSO is an object of the whole domain, under `CN=System`, that belongs to no OU
-//! of the tree; the list of the PSOs by precedence, beside the domain policy, says at a glance
-//! what wins.
+//! fine-grained password policy. Structures in `pso.blp` and `dialogue-pso.blp`; texts,
+//! state of the list and of the form in `pso_views` (`PsoList`, `PsoForm`), changesets in
+//! `annuaire_core::pso`. A window apart, as « Group Policy » and « DNS »: a PSO is an object
+//! of the whole domain, under `CN=System`, that belongs to no OU of the tree; the list of the
+//! PSOs by precedence, beside the domain policy, says at a glance what wins.
 //!
 //! Read on the write connection of the main window (PDC emulator): the versions read guard
 //! the modifications (ADR 0006). « New policy » (Ctrl+N) starts from the domain policy, as
@@ -15,27 +15,23 @@
 //! list only.
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use annuaire_core::cache::Source;
-use annuaire_core::changes::{Changeset, Report};
-use annuaire_core::pso::{self as p, PsoRead, Settings};
+use annuaire_core::changes::Report;
+use annuaire_core::pso::PsoRead;
 use annuaire_core::source::Item;
 use gtk::{gio, glib};
 
-use crate::delegation::{MAX_RESULTS, candidate_row};
+use crate::delegation::candidate_row;
 use crate::errors;
 use crate::feed::Feed;
 use crate::gpo_dialogs::count_text;
-use crate::i18n::{fill, tr};
 use crate::pso_views as pv;
 use crate::scope::TemplateScope;
-use crate::security_views as sv;
-use crate::sheet_views::{self as shv, ElementView};
 use crate::writes::{self, Options};
 
 fn empty(list: &gtk::ListBox) {
@@ -75,9 +71,8 @@ mod imp {
         #[template_child]
         pub toasts: TemplateChild<adw::ToastOverlay>,
         pub source: OnceCell<Arc<dyn Source>>,
-        pub psos: RefCell<Vec<PsoRead>>,
-        pub domain: RefCell<Option<Settings>>,
-        pub generation: Cell<u64>,
+        /// What was read and the generation of the readings (`pso_views`).
+        pub model: RefCell<pv::PsoList>,
     }
 
     impl std::fmt::Debug for PsoWindow {
@@ -106,7 +101,7 @@ mod imp {
 
     impl WindowImpl for PsoWindow {
         fn close_request(&self) -> glib::Propagation {
-            self.generation.set(self.generation.get() + 1);
+            self.model.borrow_mut().close();
             self.parent_close_request()
         }
     }
@@ -130,6 +125,7 @@ impl PsoWindow {
             .build();
         let imp = window.imp();
         imp.title.set_subtitle(&source.profile().domain);
+        *imp.model.borrow_mut() = pv::PsoList::new(source.profile().read_only);
         let _ = imp.source.set(source);
         imp.psos_list.connect_row_activated({
             let weak = window.downgrade();
@@ -153,7 +149,7 @@ impl PsoWindow {
     }
 
     fn read_only(&self) -> bool {
-        self.source().profile().read_only
+        self.imp().model.borrow().read_only()
     }
 
     fn install_actions(&self) {
@@ -209,94 +205,85 @@ impl PsoWindow {
     pub fn reload(&self) {
         let imp = self.imp();
         let Some(context) = writes::context(self) else {
-            imp.error.set_title(&tr("No domain is open."));
-            imp.state.set_visible_child_name("erreur");
+            self.show_view(&pv::PsoList::no_domain());
             return;
         };
-        imp.generation.set(imp.generation.get() + 1);
-        let generation = imp.generation.get();
-        imp.state.set_visible_child_name("chargement");
+        let generation = imp.model.borrow_mut().begin();
+        self.show_view(&pv::ListView::Loading);
         let (connection, weak) = (context.connection.clone(), self.downgrade());
         let domain = context.profile.domain.clone();
         glib::spawn_future_local(async move {
-            let read = gio::spawn_blocking(move || {
-                Ok::<_, annuaire_core::connection::Failure>((
-                    p::read_psos(&connection)?,
-                    p::read_domain(&connection)?,
-                ))
-            })
-            .await;
+            let read = gio::spawn_blocking(move || pv::read_listing(&connection)).await;
             let Some(window) = weak.upgrade() else { return };
-            let imp = window.imp();
-            if generation != imp.generation.get() {
-                return;
-            }
-            match read {
-                Ok(Ok((psos, settings))) => {
-                    *imp.psos.borrow_mut() = psos;
-                    *imp.domain.borrow_mut() = Some(settings);
-                    window.show();
-                }
-                Ok(Err(failure)) => {
-                    let problem = errors::failure_problem(&failure, &domain);
-                    imp.error.set_title(&tr("Policies cannot be read"));
-                    imp.error
-                        .set_description(Some(&glib::markup_escape_text(&problem.message)));
-                    imp.state.set_visible_child_name("erreur");
-                }
-                Err(_) => {}
+            let Ok(read) = read else { return };
+            let view = window
+                .imp()
+                .model
+                .borrow_mut()
+                .loaded(generation, read, &domain);
+            if let Some(view) = view {
+                window.show_view(&view);
             }
         });
     }
 
+    fn show_view(&self, view: &pv::ListView) {
+        let imp = self.imp();
+        match view {
+            pv::ListView::Loading => imp.state.set_visible_child_name("chargement"),
+            pv::ListView::Content => self.show(),
+            pv::ListView::Failed { title, detail } => {
+                imp.error.set_title(title);
+                if let Some(detail) = detail {
+                    imp.error
+                        .set_description(Some(&glib::markup_escape_text(detail)));
+                }
+                imp.state.set_visible_child_name("erreur");
+            }
+        }
+    }
+
     fn show(&self) {
         let imp = self.imp();
-        if let Some(settings) = imp.domain.borrow().as_ref() {
+        let (summary, rows, psos) = {
+            let model = imp.model.borrow();
+            (model.domain_summary(), model.rows(), model.psos().to_vec())
+        };
+        if let Some(summary) = summary {
             imp.domain_row
-                .set_subtitle(&glib::markup_escape_text(&pv::summary(settings)));
+                .set_subtitle(&glib::markup_escape_text(&summary));
         }
         empty(&imp.psos_list);
-        let psos = imp.psos.borrow().clone();
-        for (index, pso) in psos.iter().enumerate() {
-            imp.psos_list.append(&self.row(index, pso));
+        for (row, pso) in rows.iter().zip(&psos) {
+            imp.psos_list.append(&self.row(row, pso));
         }
         imp.psos_list.set_visible(!psos.is_empty());
         imp.none_label.set_visible(psos.is_empty());
         imp.state.set_visible_child_name("contenu");
     }
 
-    fn row(&self, index: usize, pso: &PsoRead) -> adw::ActionRow {
+    fn row(&self, shown: &pv::PsoRow, pso: &PsoRead) -> adw::ActionRow {
         let row = adw::ActionRow::builder()
-            .title(glib::markup_escape_text(&pv::title(pso)).as_str())
-            .subtitle(
-                glib::markup_escape_text(&format!(
-                    "{}\n{}",
-                    pv::summary(&pso.settings),
-                    pv::targets_text(&pso.targets)
-                ))
-                .as_str(),
-            )
+            .title(glib::markup_escape_text(&shown.title).as_str())
+            .subtitle(glib::markup_escape_text(&shown.subtitle).as_str())
             .activatable(!self.read_only())
             .subtitle_lines(0)
             .build();
-        row.set_widget_name(&index.to_string());
+        row.set_widget_name(&shown.index.to_string());
         if !self.read_only() {
             type Handler = fn(&PsoWindow, PsoRead);
-            let actions: [(&str, String, Handler); 2] = [
-                ("document-edit-symbolic", tr("Edit"), Self::edit),
-                ("user-trash-symbolic", tr("Delete"), Self::delete),
+            let actions: [(&str, &pv::RowAction, Handler); 2] = [
+                ("document-edit-symbolic", &shown.edit, Self::edit),
+                ("user-trash-symbolic", &shown.delete, Self::delete),
             ];
-            for (icon, text, handler) in actions {
+            for (icon, action, handler) in actions {
                 let button = gtk::Button::builder()
                     .icon_name(icon)
                     .valign(gtk::Align::Center)
-                    .tooltip_text(text.as_str())
+                    .tooltip_text(action.tooltip.as_str())
                     .build();
                 button.add_css_class("flat");
-                button.update_property(&[gtk::accessible::Property::Label(&format!(
-                    "{text} : {}",
-                    pso.name
-                ))]);
+                button.update_property(&[gtk::accessible::Property::Label(&action.label)]);
                 let (weak, pso) = (self.downgrade(), pso.clone());
                 button.connect_clicked(move |_| {
                     if let Some(window) = weak.upgrade() {
@@ -317,7 +304,7 @@ impl PsoWindow {
             .widget_name()
             .parse::<usize>()
             .ok()
-            .and_then(|i| self.imp().psos.borrow().get(i).cloned());
+            .and_then(|i| self.imp().model.borrow().at(i).cloned());
         if let Some(pso) = pso {
             self.edit(pso);
         }
@@ -338,27 +325,8 @@ impl PsoWindow {
         if writes::context(self).is_none() || self.read_only() {
             return;
         }
-        let imp = self.imp();
-        let start = imp.domain.borrow().unwrap_or_default();
-        let precedences: Vec<i64> = imp
-            .psos
-            .borrow()
-            .iter()
-            .map(|x| x.settings.precedence)
-            .collect();
-        let settings = Settings {
-            precedence: precedences.iter().max().map_or(10, |m| m + 10),
-            ..start
-        };
-        let others: Vec<String> = imp.psos.borrow().iter().map(|x| x.name.clone()).collect();
-        PsoDialog::new(
-            self.source().clone(),
-            None,
-            settings,
-            others,
-            self.finished(),
-        )
-        .present(Some(self));
+        let form = self.imp().model.borrow().new_form();
+        PsoDialog::new(self.source().clone(), form, self.finished()).present(Some(self));
     }
 
     /// The PSO read again just before a write (`reload`).
@@ -370,24 +338,20 @@ impl PsoWindow {
         let domain = context.profile.domain.clone();
         glib::spawn_future_local(async move {
             let dn = pso.dn.clone();
-            let read = gio::spawn_blocking(move || p::read_pso(&connection, &dn)).await;
+            let read = gio::spawn_blocking(move || pv::read_again(&connection, &dn)).await;
             let Some(window) = weak.upgrade() else { return };
-            match read {
-                Ok(Ok(Some(again))) => then(&window, again),
-                Ok(Ok(None)) => {
-                    writes::announce(&window, &tr("This policy no longer exists."), None);
+            let Ok(read) = read else { return };
+            match pv::reread_outcome(read, &domain) {
+                pv::Reread::Found(again) => then(&window, again),
+                pv::Reread::Gone(message) => {
+                    writes::announce(&window, &message, None);
                     window.reload();
                 }
-                Ok(Err(failure)) => {
-                    let problem = errors::failure_problem(&failure, &domain);
-                    writes::show_error(
-                        &window,
-                        &tr("Policy cannot be read"),
-                        &problem.message,
-                        &problem.detail,
-                    );
-                }
-                Err(_) => {}
+                pv::Reread::Failed {
+                    title,
+                    message,
+                    detail,
+                } => writes::show_error(&window, &title, &message, &detail),
             }
         });
     }
@@ -396,23 +360,9 @@ impl PsoWindow {
         self.read_again(
             pso,
             Box::new(|window, again| {
-                let others: Vec<String> = window
-                    .imp()
-                    .psos
-                    .borrow()
-                    .iter()
-                    .filter(|x| x.dn != again.dn)
-                    .map(|x| x.name.clone())
-                    .collect();
-                let settings = again.settings;
-                PsoDialog::new(
-                    window.source().clone(),
-                    Some(again),
-                    settings,
-                    others,
-                    window.finished(),
-                )
-                .present(Some(window));
+                let form = window.imp().model.borrow().edit_form(again);
+                PsoDialog::new(window.source().clone(), form, window.finished())
+                    .present(Some(window));
             }),
         );
     }
@@ -421,37 +371,17 @@ impl PsoWindow {
         self.read_again(
             pso,
             Box::new(|window, again| {
-                let changeset = match p::delete(&again) {
+                let changeset = match pv::deletion(&again) {
                     Ok(c) => c,
-                    Err(e) => {
-                        writes::show_error(
-                            window,
-                            &tr("Invalid policy"),
-                            &pv::pso_error_text(&e),
-                            "",
-                        );
+                    Err(refusal) => {
+                        writes::show_error(window, &refusal.title, &refusal.message, "");
                         return;
                     }
                 };
-                let remarks = vec![
-                    fill(
-                        &tr("Deletion of the fine-grained password policy “{nom}”; {cibles}."),
-                        &[
-                            ("nom", &again.name),
-                            ("cibles", &pv::targets_text(&again.targets).to_lowercase()),
-                        ],
-                    ),
-                    tr(
-                        "The accounts it applied to fall back to the domain policy, or to the next policy by precedence. Undoing recreates the policy with the accounts and groups it applies to.",
-                    ),
-                ];
                 let finished = window.finished();
                 writes::propose(
                     window,
-                    Changeset {
-                        operations: changeset.operations,
-                        remarks,
-                    },
+                    changeset,
                     Options {
                         finished: Some(Box::new(move |report| finished(report))),
                         ..Options::default()
@@ -497,13 +427,7 @@ impl PsoWindow {
         match name {
             None => self.new_policy(),
             Some(name) => {
-                let found = self
-                    .imp()
-                    .psos
-                    .borrow()
-                    .iter()
-                    .find(|x| x.name == name)
-                    .cloned();
+                let found = self.imp().model.borrow().named(name).cloned();
                 if let Some(pso) = found {
                     self.edit(pso);
                 }
@@ -513,13 +437,7 @@ impl PsoWindow {
 
     /// Deletes the PSO named `name` (trials).
     pub fn trial_delete(&self, name: &str) {
-        let found = self
-            .imp()
-            .psos
-            .borrow()
-            .iter()
-            .find(|x| x.name == name)
-            .cloned();
+        let found = self.imp().model.borrow().named(name).cloned();
         if let Some(pso) = found {
             self.delete(pso);
         }
@@ -575,17 +493,11 @@ mod dialog_imp {
         #[template_child]
         pub continue_button: TemplateChild<gtk::Button>,
         pub source: OnceCell<Arc<dyn Source>>,
-        pub pso: OnceCell<Option<PsoRead>>,
-        pub others: RefCell<Vec<String>>,
         pub finished: RefCell<Option<Finished>>,
-        pub settings: RefCell<Option<Settings>>,
-        pub targets: RefCell<Vec<String>>,
-        /// Targets added on which a PSO has no effect (key: DN in lower case).
-        pub without_effect: RefCell<HashMap<String, String>>,
-        /// Durations read: text shown and exact value, kept if the text does not change.
-        pub origins: RefCell<HashMap<&'static str, (String, i64)>>,
+        /// What the fields start from, the settings checked, the targets and the results of
+        /// their search (`pso_views`).
+        pub form: RefCell<pv::PsoForm>,
         pub search: RefCell<Option<Rc<Feed>>>,
-        pub received: RefCell<Vec<(ElementView, String)>>,
         pub ready: Cell<bool>,
     }
 
@@ -646,47 +558,27 @@ glib::wrapper! {
         @implements gtk::Accessible, gtk::Buildable, gtk::ConstraintTarget, gtk::ShortcutManager;
 }
 
-const NUMBERS: [&str; 4] = [
-    "priorite",
-    "longueur_minimale",
-    "historique",
-    "seuil_verrouillage",
-];
-const DURATIONS: [&str; 4] = [
-    "age_minimal",
-    "age_maximal",
-    "duree_verrouillage",
-    "fenetre_verrouillage",
-];
-
 impl PsoDialog {
-    fn new(
-        source: Arc<dyn Source>,
-        pso: Option<PsoRead>,
-        settings: Settings,
-        others: Vec<String>,
-        finished: Finished,
-    ) -> Self {
+    fn new(source: Arc<dyn Source>, form: pv::PsoForm, finished: Finished) -> Self {
         let dialog: Self = glib::Object::new();
         let imp = dialog.imp();
         let _ = imp.source.set(source);
-        *imp.others.borrow_mut() = others.iter().map(|n| n.to_lowercase()).collect();
         *imp.finished.borrow_mut() = Some(finished);
-        *imp.targets.borrow_mut() = pso.as_ref().map(|x| x.targets.clone()).unwrap_or_default();
-        dialog.fill(&settings);
-        match &pso {
-            Some(pso) => {
-                imp.title.set_subtitle(&glib::markup_escape_text(&pso.name));
-                imp.name_entry.set_text(&pso.name);
+        let initial = form.initial().clone();
+        dialog.fill(&initial);
+        match form.name_tooltip() {
+            Some(tooltip) => {
+                imp.title
+                    .set_subtitle(&glib::markup_escape_text(&form.subtitle()));
+                imp.name_entry.set_text(&initial.name);
                 imp.name_entry.set_editable(false);
-                imp.name_entry
-                    .set_tooltip_text(Some(&tr("A policy name cannot be changed here.")));
-                imp.description_entry.set_text(&pso.description);
+                imp.name_entry.set_tooltip_text(Some(&tooltip));
+                imp.description_entry.set_text(&initial.description);
                 dialog.set_focus(Some(&*imp.precedence));
             }
-            None => imp.title.set_subtitle(&tr("New policy")),
+            None => imp.title.set_subtitle(&form.subtitle()),
         }
-        let _ = imp.pso.set(pso);
+        *imp.form.borrow_mut() = form;
         let weak = dialog.downgrade();
         imp.candidates_list.connect_row_activated(move |_, row| {
             if let Some(dialog) = weak.upgrade() {
@@ -720,71 +612,28 @@ impl PsoDialog {
     }
 
     /// `_remplir`.
-    fn fill(&self, settings: &Settings) {
+    fn fill(&self, initial: &pv::PsoInput) {
         let imp = self.imp();
-        for name in NUMBERS {
-            if let p::FieldValue::Number(n) = settings.get(name) {
-                self.spin(name).set_value(n as f64);
-            }
+        for (name, number) in pv::NUMBERS.iter().zip(initial.numbers) {
+            self.spin(name).set_value(number as f64);
         }
-        imp.complexity.set_active(settings.complexity);
-        imp.reversible_encryption.set_active(settings.reversible);
-        for name in DURATIONS {
-            if let p::FieldValue::Number(value) = settings.get(name) {
-                let text = pv::duration_input(value);
-                imp.origins.borrow_mut().insert(name, (text.clone(), value));
-                self.duration_entry(name).set_text(&text);
-            }
+        imp.complexity.set_active(initial.complexity);
+        imp.reversible_encryption.set_active(initial.reversible);
+        for (name, text) in pv::DURATIONS.iter().zip(&initial.durations) {
+            self.duration_entry(name).set_text(text);
         }
     }
 
-    /// The settings typed, or the reasons that prevent writing them (`_lire`).
-    fn read(&self) -> Result<Settings, Vec<String>> {
+    /// What the fields hold (`_lire`).
+    fn input(&self) -> pv::PsoInput {
         let imp = self.imp();
-        let mut errors = Vec::new();
-        let mut settings = Settings::default();
-        for name in NUMBERS {
-            settings.set(name, p::FieldValue::Number(self.spin(name).value() as i64));
-        }
-        settings.complexity = imp.complexity.is_active();
-        settings.reversible = imp.reversible_encryption.is_active();
-        for name in DURATIONS {
-            let entry = self.duration_entry(name);
-            let text = entry.text().to_string();
-            let origin = imp.origins.borrow().get(name).cloned();
-            let value = match origin {
-                Some((shown, value)) if text.trim() == shown => Ok(value),
-                _ => pv::duration_from_input(&text, name),
-            };
-            match value {
-                Ok(v) => {
-                    entry.remove_css_class("error");
-                    settings.set(name, p::FieldValue::Number(v));
-                }
-                Err(e) => {
-                    entry.add_css_class("error");
-                    errors.push(format!("{} : {e}", pv::field_title(name)));
-                }
-            }
-        }
-        if imp.pso.get().is_none_or(Option::is_none) {
-            match p::check_name(&imp.name_entry.text()) {
-                Ok(name) => {
-                    if imp.others.borrow().contains(&name.to_lowercase()) {
-                        errors.push(tr("A policy with this name already exists."));
-                    }
-                }
-                Err(e) => errors.push(pv::pso_error_text(&e)),
-            }
-        }
-        if !errors.is_empty() {
-            return Err(errors);
-        }
-        let problems = p::problems(&settings);
-        if problems.is_empty() {
-            Ok(settings)
-        } else {
-            Err(problems.iter().map(pv::problem_text).collect())
+        pv::PsoInput {
+            name: imp.name_entry.text().to_string(),
+            description: imp.description_entry.text().to_string(),
+            numbers: pv::NUMBERS.map(|name| self.spin(name).value() as i64),
+            complexity: imp.complexity.is_active(),
+            reversible: imp.reversible_encryption.is_active(),
+            durations: pv::DURATIONS.map(|name| self.duration_entry(name).text().to_string()),
         }
     }
 
@@ -794,12 +643,18 @@ impl PsoDialog {
         if !imp.ready.get() {
             return;
         }
-        let read = self.read();
-        let errors = read.as_ref().err().cloned().unwrap_or_default();
-        imp.problems.set_label(&errors.join("\n"));
-        imp.problems_group.set_visible(!errors.is_empty());
-        imp.continue_button.set_sensitive(read.is_ok());
-        *imp.settings.borrow_mut() = read.ok();
+        let check = imp.form.borrow_mut().check(&self.input());
+        for (name, unreadable) in pv::DURATIONS.iter().zip(check.unreadable) {
+            let entry = self.duration_entry(name);
+            if unreadable {
+                entry.add_css_class("error");
+            } else {
+                entry.remove_css_class("error");
+            }
+        }
+        imp.problems.set_label(&check.text());
+        imp.problems_group.set_visible(!check.valid());
+        imp.continue_button.set_sensitive(check.valid());
     }
 
     // --- Targets ----------------------------------------------------------------------------
@@ -807,36 +662,24 @@ impl PsoDialog {
     fn show_targets(&self) {
         let imp = self.imp();
         empty(&imp.targets_list);
-        let targets = imp.targets.borrow().clone();
-        for dn in &targets {
-            let mut subtitle = dn.clone();
-            if let Some(why) = imp.without_effect.borrow().get(&dn.to_lowercase()) {
-                subtitle = format!("{why} · {dn}");
-            }
-            let name = pv::target_name(dn);
+        let targets = imp.form.borrow().targets();
+        for target in &targets {
             let row = adw::ActionRow::builder()
-                .title(glib::markup_escape_text(&name).as_str())
-                .subtitle(glib::markup_escape_text(&subtitle).as_str())
+                .title(glib::markup_escape_text(&target.name).as_str())
+                .subtitle(glib::markup_escape_text(&target.subtitle).as_str())
                 .subtitle_lines(2)
                 .build();
             let button = gtk::Button::builder()
                 .icon_name("list-remove-symbolic")
                 .valign(gtk::Align::Center)
-                .tooltip_text(tr("Remove"))
+                .tooltip_text(target.remove_tooltip.as_str())
                 .build();
             button.add_css_class("flat");
-            button.update_property(&[gtk::accessible::Property::Label(&fill(
-                &tr("Remove: {nom}"),
-                &[("nom", &name)],
-            ))]);
-            let (weak, dn) = (self.downgrade(), dn.clone());
+            button.update_property(&[gtk::accessible::Property::Label(&target.remove_label)]);
+            let (weak, dn) = (self.downgrade(), target.dn.clone());
             button.connect_clicked(move |_| {
                 if let Some(dialog) = weak.upgrade() {
-                    dialog
-                        .imp()
-                        .targets
-                        .borrow_mut()
-                        .retain(|x| !x.eq_ignore_ascii_case(&dn));
+                    dialog.imp().form.borrow_mut().remove_target(&dn);
                     dialog.show_targets();
                 }
             });
@@ -857,13 +700,13 @@ impl PsoDialog {
         self.stop();
         let imp = self.imp();
         empty(&imp.candidates_list);
-        imp.received.borrow_mut().clear();
         imp.candidates_list.set_visible(false);
-        let Some(filter) = sv::delegates_filter(&imp.target_entry.text()) else {
+        let filter = imp.form.borrow_mut().search(&imp.target_entry.text());
+        let Some(filter) = filter else {
             imp.candidates_count.set_label("");
             return;
         };
-        imp.candidates_count.set_label(&tr("Searching…"));
+        imp.candidates_count.set_label(&pv::searching_text());
         let source = imp.source.get().expect("set by new").clone();
         let domain = source.profile().domain.clone();
         let (deliver_to, finish_to) = (self.downgrade(), self.downgrade());
@@ -874,21 +717,15 @@ impl PsoDialog {
                     return;
                 };
                 let imp = dialog.imp();
-                for item in &items {
-                    let view = shv::element_from_item(item);
-                    if imp.received.borrow().len() < MAX_RESULTS {
-                        imp.candidates_list
-                            .append(&candidate_row(&view, &tr("Add")));
-                    }
-                    let why = match item {
-                        Item::Object(object) => pv::without_effect(object),
-                        Item::Unreadable { .. } => String::new(),
-                    };
-                    imp.received.borrow_mut().push((view, why));
+                let (shown, n) = {
+                    let mut form = imp.form.borrow_mut();
+                    (form.deliver(&items), form.received())
+                };
+                for view in &shown {
+                    imp.candidates_list
+                        .append(&candidate_row(view, &pv::add_text()));
                 }
-                imp.candidates_list
-                    .set_visible(!imp.received.borrow().is_empty());
-                let n = imp.received.borrow().len();
+                imp.candidates_list.set_visible(n != 0);
                 imp.candidates_count.set_label(&count_text(n, false));
             },
             move |error| {
@@ -902,7 +739,7 @@ impl PsoDialog {
                         .candidates_count
                         .set_label(&errors::search_problem(&error, &domain).message),
                     None => {
-                        let n = imp.received.borrow().len();
+                        let n = imp.form.borrow().received();
                         imp.candidates_count.set_label(&count_text(n, true));
                     }
                 }
@@ -915,25 +752,9 @@ impl PsoDialog {
     fn chosen(&self, row: &gtk::ListBoxRow) {
         let imp = self.imp();
         let dn = row.widget_name().to_string();
-        let found = imp
-            .received
-            .borrow()
-            .iter()
-            .find(|(v, _)| v.dn == dn)
-            .cloned();
-        let Some((view, why)) = found else { return };
-        let known = imp
-            .targets
-            .borrow()
-            .iter()
-            .any(|x| x.eq_ignore_ascii_case(&view.dn));
-        if !known {
-            imp.targets.borrow_mut().push(view.dn.clone());
-            if !why.is_empty() {
-                imp.without_effect
-                    .borrow_mut()
-                    .insert(view.dn.to_lowercase(), why);
-            }
+        let found = imp.form.borrow_mut().choose(&dn);
+        if !found {
+            return;
         }
         imp.target_entry.set_text("");
         self.show_targets();
@@ -945,46 +766,31 @@ impl PsoDialog {
     fn proceed(&self) {
         self.changed();
         let imp = self.imp();
-        let Some(settings) = *imp.settings.borrow() else {
+        if imp.form.borrow().settings().is_none() {
             return;
-        };
+        }
         let Some(context) = writes::context(self) else {
             return;
         };
         let Some(state) = context.connection.state() else {
             return;
         };
-        let description = imp.description_entry.text().to_string();
-        let targets = imp.targets.borrow().clone();
-        let built = match imp.pso.get().cloned().flatten() {
-            None => p::create(
-                &state.root_dse.default_naming_context,
-                &imp.name_entry.text(),
-                &settings,
-                &targets,
-                &description,
-            ),
-            Some(pso) => p::modify(&pso, &settings, Some(&targets), Some(&description)),
-        };
+        let built = imp
+            .form
+            .borrow()
+            .changeset(&state.root_dse.default_naming_context, &self.input());
         let changeset = match built {
-            Ok(c) => c,
-            Err(e) => {
-                writes::show_error(self, &tr("Invalid policy"), &pv::pso_error_text(&e), "");
+            Some(Ok(c)) => c,
+            Some(Err(refusal)) => {
+                writes::show_error(self, &refusal.title, &refusal.message, "");
                 return;
             }
+            None => return,
         };
-        let without: Vec<String> = targets
-            .iter()
-            .filter(|d| imp.without_effect.borrow().contains_key(&d.to_lowercase()))
-            .map(|d| pv::target_name(d))
-            .collect();
         let weak = self.downgrade();
         writes::propose(
             self,
-            Changeset {
-                operations: changeset.operations,
-                remarks: pv::remarks(&without),
-            },
+            changeset,
             Options {
                 finished: Some(Box::new(move |report| {
                     if let Some(dialog) = weak.upgrade() {

@@ -1,10 +1,11 @@
 # Calinda
 
-Calinda est un outil GNOME (GTK 4, libadwaita) d'administration Active Directory, pour les
-domaines Samba AD et Windows AD. Il est écrit en Rust. Son nom est celui de la calinda, une danse
+Calinda est un outil d'administration Active Directory, pour les domaines Samba AD et Windows
+AD, sous GNOME (GTK 4, libadwaita) et, depuis la version 1.5.2, sous macOS (SwiftUI). Il est
+écrit en Rust. Son nom est celui de la calinda, une danse
 d'origine africaine passée par les Antilles, comme la samba en est une autre.
 
-La version 1.5.0 couvre les comptes, les ordinateurs et les contacts (objets supprimés et
+La version 1.5.2 couvre les comptes, les ordinateurs et les contacts (objets supprimés et
 restauration, délégation, LAPS en clair et chiffré, BitLocker, import CSV et modifications en
 masse), le DNS, la sécurité des objets, les stratégies de groupe jusqu'à leur contenu, et les
 partages des serveurs de fichiers avec les droits NTFS de leurs dossiers ; l'interface existe en
@@ -30,6 +31,18 @@ sudo dnf install calinda
 Les paquets de chaque version (RPM, SRPM, `.deb` pour Ubuntu) sont aussi joints aux
 [versions publiées](https://github.com/f3nr1l/calinda/releases).
 
+Sur macOS (Apple Silicon, macOS 14 et suivants), deux fichiers sont joints aux versions
+publiées :
+
+- l'archive des sources `calinda-<version>-macos-source.tar.xz`, à construire soi-même avec
+  Xcode et une chaîne Rust, sans accès au réseau : c'est la voie recommandée tant que
+  l'application n'est pas signée par un certificat de développeur. Le mode d'emploi,
+  `BUILDING-macOS.md`, est à la racine de l'archive ; il se résume à
+  `macos/build.sh --test` puis `macos/package.sh --no-build` ;
+- l'image disque `Calinda-<version>-arm64.dmg`, où glisser Calinda dans Applications. Sa
+  signature est ad hoc : elle s'ouvre sans avertissement sur le Mac qui l'a construite, mais
+  Gatekeeper la refuse sur un autre Mac.
+
 ## Organisation
 
 Les crates gardent le nom d'origine du projet.
@@ -40,8 +53,17 @@ Les crates gardent le nom d'origine du projet.
   StartTLS), recherches, modèle, changesets et journal, SYSVOL en SMB 3 (ou en SMB 2 signé,
   sur option du profil), DNS, GPO, copie locale ; partages et droits NTFS des serveurs de
   fichiers (DCE/RPC sur SMB : srvsvc, samr, lsarpc, winreg).
-- `rust/annuaire-app` : l'application, dont les interfaces sont décrites en Blueprint
+- `rust/annuaire-views` : ce que les écrans montrent, sans boîte à outils graphique : textes,
+  lignes et arbres, formulaires, contrôle des saisies, messages d'erreur. La traduction passe
+  par un traducteur que l'application enregistre au démarrage ; l'heure locale vient de la
+  base de fuseaux du système.
+- `rust/annuaire-app` : l'application GNOME (GTK 4, libadwaita), qui construit ses widgets à
+  partir de `annuaire-views` ; ses interfaces sont décrites en Blueprint
   (`rust/annuaire-app/data/ui`).
+- `macos/` : l'application macOS, dans un workspace Cargo à part : le pont uniffi entre le
+  moteur et Swift (`macos/bridge`), l'interface SwiftUI (`macos/app`), et les scripts qui
+  construisent l'application, son image disque et l'archive des sources
+  ([macos/README.md](macos/README.md)).
 - `data/` : fichier `.desktop`, metainfo, schéma GSettings, icônes.
 - `po/` : catalogue de traduction.
 - `packaging/rpm/` : le `.spec` ; `packaging/deb/` : le répertoire `debian/`.

@@ -756,7 +756,13 @@ impl DirectSource {
                 added: Mutex::new(false),
             }),
         };
-        search::search(&self.connection.submitter(), search, pages);
+        // The level under a container just written is read where it was written: the DC of
+        // the readings may not have it yet, and would answer that the base does not exist.
+        let submitter = match scope {
+            Scope::OneLevel => self.connection_for(base).submitter(),
+            _ => self.connection.submitter(),
+        };
+        search::search(&submitter, search, pages);
         flux
     }
 
@@ -1077,7 +1083,8 @@ impl DirectSource {
     }
 
     pub fn security(&self, dn: &str) -> Result<Option<SecurityReading>, Failure> {
-        security::read_security(&self.connection, dn)
+        // An object just written is read where it was written (`note_written`).
+        security::read_security(&self.connection_for(dn), dn)
     }
 
     /// Direct, primary and recursive groups of an object (J1.7). Blocking.
